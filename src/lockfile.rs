@@ -6,6 +6,8 @@
 //! dependency graph identifies the path packages (workspace members and path
 //! dependencies) whose resolved closure contains one of them. A lockfile does
 //! not record features, so feature changes must come from manifest analysis.
+//! A workspace dependency whose entry changed affects the same path packages:
+//! those whose resolved closure contains it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -97,6 +99,37 @@ pub fn lockfile_change(base: &str, head: &str) -> Result<LockfileChange, Lockfil
             .map(|key| key.name.clone())
             .collect(),
         affected_path_packages,
+    })
+}
+
+/// The packages a change to the named dependencies can affect, through the
+/// graph of one lockfile: every locked package with one of those names, and
+/// the path packages whose resolved closure contains one. Names compare with
+/// `-` and `_` treated alike.
+pub fn dependency_change(
+    lockfile: &str,
+    names: &BTreeSet<String>,
+) -> Result<LockfileChange, LockfileUncertainty> {
+    let lockfile = Lockfile::parse(lockfile, "head")?;
+    let normalize = |name: &str| name.replace('_', "-");
+    let names = names
+        .iter()
+        .map(|name| normalize(name))
+        .collect::<BTreeSet<_>>();
+    let changed = lockfile
+        .packages
+        .keys()
+        .filter(|key| names.contains(&normalize(&key.name)))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    Ok(LockfileChange {
+        changed_packages: changed.iter().map(PackageKey::label).collect(),
+        changed_path_packages: changed
+            .iter()
+            .filter(|key| key.source.is_none())
+            .map(|key| key.name.clone())
+            .collect(),
+        affected_path_packages: lockfile.path_packages_reaching(&changed),
     })
 }
 
@@ -331,6 +364,32 @@ mod tests {
                 registry_package("serde", serde_version, serde_checksum, &[]),
             ],
         )
+    }
+
+    #[test]
+    fn dependency_change_reaches_dependents_of_every_locked_version() {
+        let lockfile = lockfile(
+            4,
+            &[
+                path_package("app", &["serde_json"]),
+                path_package("cli", &["clap"]),
+                path_package("top", &["app"]),
+                registry_package("clap", "4.0.0", "c1", &[]),
+                registry_package("serde-json", "1.0.0", "s1", &[]),
+            ],
+        )
+        .replace("serde_json", "serde-json");
+        let change = dependency_change(&lockfile, &names(&["serde_json"])).expect("attributed");
+        assert_eq!(change.changed_packages, names(&["serde-json 1.0.0"]));
+        assert_eq!(change.affected_path_packages, names(&["app", "top"]));
+        assert!(change.changed_path_packages.is_empty());
+        let change = dependency_change(&lockfile, &names(&["app"])).expect("attributed");
+        assert_eq!(change.changed_path_packages, names(&["app"]));
+        assert_eq!(change.affected_path_packages, names(&["app", "top"]));
+        assert_eq!(
+            dependency_change(&lockfile, &names(&["unused"])).expect("attributed"),
+            LockfileChange::default()
+        );
     }
 
     #[test]

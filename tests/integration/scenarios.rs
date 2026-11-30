@@ -346,7 +346,7 @@ fn mixed_test_only_change_does_not_pull_in_its_dependents() {
 #[test]
 fn workspace_manifest_change_widens_only_its_own_workspace() {
     let monorepo = Monorepo::new(vec![
-        ws("core").package(pkg("math")),
+        ws("core").lockfile().package(pkg("math")),
         ws("sdk").package(pkg("state").dep_at("math", "../../core/math")),
     ]);
     let payload = workspace_level_payload(&monorepo, "core");
@@ -355,15 +355,43 @@ fn workspace_manifest_change_widens_only_its_own_workspace() {
         monorepo,
         &[edit(
             "core/Cargo.toml",
-            "[workspace]\nmembers = [\"math\"]\nresolver = \"2\"\n# touched\n",
+            "[workspace]\nmembers = [\"math\"]\nresolver = \"2\"\n\n[profile.dev]\nopt-level = 1\n",
         )],
         &Expect::exact(&[target("core/math")])
             .require_command(CommandExpectation::new("core", CommandMode::WorkspaceWide))
             .forbid_global_fail_wide()
-            .note(
-                "a workspace manifest has no owning package; widening must stay in that workspace",
-            ),
+            .note("a profile change can reach every member; widening must stay in that workspace"),
         Some(payload),
+    );
+}
+
+/// Only `core` and its dependent `api` resolve the changed workspace
+/// dependency, so `cli` and a workspace-wide run are left out. Adding an
+/// entry no member uses selects nothing.
+#[test]
+fn workspace_dependency_change_selects_only_members_that_resolve_it() {
+    let manifest = |entries: &str| {
+        format!(
+            "[workspace]\nmembers = [\"core\", \"api\", \"cli\"]\nresolver = \
+             \"2\"\n\n[workspace.dependencies]\ncore = {{ path = \"core\"{entries}\n"
+        )
+    };
+    let monorepo = Monorepo::new(vec![
+        ws("svc")
+            .lockfile()
+            .file("Cargo.toml", &manifest(" }"))
+            .package(pkg("core").feature("extra", &[]))
+            .package(pkg("api").manifest_extra("[dependencies]\ncore = { workspace = true }"))
+            .package(pkg("cli")),
+    ]);
+    check(
+        "workspace_dependency_change_selects_only_members_that_resolve_it",
+        monorepo,
+        &[edit(
+            "svc/Cargo.toml",
+            &manifest(", features = [\"extra\"] }\nunused = \"1\""),
+        )],
+        &Expect::exact(&[target("svc/core"), target("svc/api")]).forbid_global_fail_wide(),
     );
 }
 
@@ -533,6 +561,37 @@ fn lockfile_change_selects_a_package_that_embeds_the_lockfile() {
         monorepo,
         &[edit("svc/Cargo.lock", &lockfile)],
         &Expect::exact(&[target("svc/cli"), target("svc/audit")]).forbid_global_fail_wide(),
+    );
+}
+
+/// `decoders` reads its own files through a macro whose path litmus cannot
+/// see in full, but every such file lies inside `decoders`, so a lockfile
+/// change that reaches only `cli` leaves `decoders` and its dependent `app`
+/// alone.
+#[test]
+fn lockfile_change_ignores_includes_confined_to_their_package() {
+    let monorepo = Monorepo::new(vec![
+        ws("svc")
+            .lockfile()
+            .package(pkg("core"))
+            .package(pkg("cli").dep("core"))
+            .package(
+                pkg("decoders")
+                    .lib_source(
+                        "macro_rules! idl {\n    ($path:literal) => { \
+                         include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/idl/\", $path)) \
+                         };\n}\npub const TOKEN: &[u8] = idl!(\"token.json\");\n",
+                    )
+                    .file("idl/token.json", "{}\n"),
+            )
+            .package(pkg("app").dep("decoders")),
+    ]);
+    let lockfile = rewind_locked_dependency(&monorepo, "svc", "cli", "core");
+    check(
+        "lockfile_change_ignores_includes_confined_to_their_package",
+        monorepo,
+        &[edit("svc/Cargo.lock", &lockfile)],
+        &Expect::exact(&[target("svc/cli")]).forbid_global_fail_wide(),
     );
 }
 
@@ -803,6 +862,220 @@ fn lockfile_is_attributed_when_root_is_a_subdirectory() {
         &monorepo,
         "svc",
         &["--base", &base, "--head", &head],
+        &["svc/Cargo.lock"],
+        &Expect::exact(&[target("svc/cli")]).forbid_global_fail_wide(),
+    );
+}
+
+/// `sdk/state` builds `core/math` with `core`'s workspace dependencies, so a
+/// feature change there reaches it although `sdk`'s lockfile is untouched.
+#[test]
+fn workspace_dependency_change_reaches_dependents_in_other_workspaces() {
+    let manifest = |features: &str| {
+        format!(
+            "[workspace]\nmembers = [\"util\", \"math\", \"other\"]\nresolver = \
+             \"2\"\n\n[workspace.dependencies]\nutil = {{ path = \"util\"{features} }}\n"
+        )
+    };
+    let monorepo = Monorepo::new(vec![
+        ws("core")
+            .lockfile()
+            .file("Cargo.toml", &manifest(""))
+            .package(pkg("util").feature("loud", &[]))
+            .package(pkg("math").manifest_extra("[dependencies]\nutil = { workspace = true }"))
+            .package(pkg("other")),
+        ws("sdk").package(pkg("state").dep_at("math", "../../core/math")),
+    ]);
+    check(
+        "workspace_dependency_change_reaches_dependents_in_other_workspaces",
+        monorepo,
+        &[edit(
+            "core/Cargo.toml",
+            &manifest(", features = [\"loud\"]"),
+        )],
+        &Expect::exact(&[
+            target("core/util"),
+            target("core/math"),
+            target("sdk/state"),
+        ])
+        .forbid_global_fail_wide(),
+    );
+}
+
+/// `[workspace.package]` is inherited wherever a member is built, so a change
+/// that cannot be attributed still reaches `sdk/state` through `core/math`.
+#[test]
+fn unattributed_workspace_manifest_reaches_dependents_in_other_workspaces() {
+    let manifest = |package: &str| {
+        format!(
+            "[workspace]\nmembers = [\"util\", \"math\", \"other\"]\nresolver = \
+             \"2\"\n{package}\n[workspace.dependencies]\nutil = {{ path = \"util\" }}\n"
+        )
+    };
+    let monorepo = Monorepo::new(vec![
+        ws("core")
+            .lockfile()
+            .file("Cargo.toml", &manifest(""))
+            .package(pkg("util"))
+            .package(pkg("math").manifest_extra("[dependencies]\nutil = { workspace = true }"))
+            .package(pkg("other")),
+        ws("sdk").package(pkg("state").dep_at("math", "../../core/math")),
+    ]);
+    check(
+        "unattributed_workspace_manifest_reaches_dependents_in_other_workspaces",
+        monorepo,
+        &[edit(
+            "core/Cargo.toml",
+            &manifest("\n[workspace.package]\nlicense = \"MIT\"\n"),
+        )],
+        &Expect::exact(&[
+            target("core/util"),
+            target("core/math"),
+            target("core/other"),
+            target("sdk/state"),
+        ])
+        .require_command(CommandExpectation::new("core", CommandMode::WorkspaceWide))
+        .forbid_global_fail_wide(),
+    );
+}
+
+/// A root package's dependents in other workspaces stay selected when its
+/// workspace manifest cannot be attributed, even beside a test-only edit that
+/// would otherwise narrow the selection.
+#[test]
+fn unattributed_root_package_manifest_keeps_its_dependents() {
+    let root = |extra: &str| {
+        format!(
+            "[package]\nname = \"rootpkg\"\nversion = \"0.1.0\"\nedition = \
+             \"2021\"\n\n[workspace]\nmembers = [\"member\"]\nresolver = \"2\"\n{extra}"
+        )
+    };
+    let monorepo = Monorepo::new(vec![
+        ws("rootpkg")
+            .lockfile()
+            .file("Cargo.toml", &root(""))
+            .file("src/lib.rs", "pub fn rootpkg() -> u32 { 1 }\n")
+            .package(pkg("member")),
+        ws("w2").package(pkg("other")),
+        ws("w3").package(pkg("consumer").dep_at("rootpkg", "../../rootpkg")),
+    ]);
+    check(
+        "unattributed_root_package_manifest_keeps_its_dependents",
+        monorepo,
+        &[
+            edit(
+                "rootpkg/Cargo.toml",
+                &root(
+                    "\n[profile.dev]\nopt-level = 1\n\n[dependencies]\nmember = { path = \
+                     \"member\" }\n",
+                ),
+            ),
+            edit(
+                "w2/other/tests/smoke.rs",
+                "#[test]\nfn smoke() {\n    assert_eq!(1, 1);\n}\n",
+            ),
+        ],
+        &Expect::exact(&[
+            target("rootpkg/member"),
+            target("w2/other"),
+            target("w3/consumer"),
+        ])
+        .require_command(CommandExpectation::new(
+            "rootpkg",
+            CommandMode::WorkspaceWide,
+        ))
+        .forbid_global_fail_wide(),
+    );
+}
+
+/// A workspace manifest that changes no workspace dependency needs no
+/// lockfile, so a metadata edit to its root package stays with that package.
+#[test]
+fn root_package_metadata_edit_needs_no_workspace_lockfile() {
+    let root = |description: &str| {
+        format!(
+            "[package]\nname = \"rooted\"\nversion = \"0.1.0\"\nedition = \
+             \"2021\"\n{description}\n[workspace]\nmembers = [\"leaf\"]\nresolver = \"2\"\n"
+        )
+    };
+    let monorepo = Monorepo::new(vec![
+        ws("rooted")
+            .file("Cargo.toml", &root(""))
+            .file("src/lib.rs", "pub fn rooted() -> u32 { 1 }\n")
+            .package(pkg("leaf")),
+    ]);
+    check(
+        "root_package_metadata_edit_needs_no_workspace_lockfile",
+        monorepo,
+        &[edit(
+            "rooted/Cargo.toml",
+            &root("description = \"rooted\"\n"),
+        )],
+        &Expect::exact(&[target("rooted/rooted")]).forbid_global_fail_wide(),
+    );
+}
+
+/// A standalone package's manifest declares no workspace, so a metadata edit
+/// stays with the package as for any member.
+#[test]
+fn standalone_package_manifest_edit_stays_package_local() {
+    let solo = |description: &str| {
+        format!(
+            "[package]\nname = \"solo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{description}"
+        )
+    };
+    let monorepo = Monorepo::new(vec![
+        ws("solo")
+            .file("Cargo.toml", &solo(""))
+            .file("src/lib.rs", "pub fn solo() -> u32 { 1 }\n"),
+        ws("app").package(pkg("consumer").dep_at("solo", "../../solo")),
+    ]);
+    check(
+        "standalone_package_manifest_edit_stays_package_local",
+        monorepo,
+        &[edit("solo/Cargo.toml", &solo("description = \"solo\"\n"))],
+        &Expect::exact(&[target("solo/solo")]).forbid_global_fail_wide(),
+    );
+}
+
+/// CI checks out the merge of the pull request into `master`, whose lockfile
+/// also carries `master`'s own change since the pull request branched
+/// (`api`'s edge). Only the pull request's change (`cli`'s edge) is
+/// attributed.
+#[test]
+fn merge_checkout_attributes_only_the_merged_branch_lockfile_change() {
+    let monorepo = Monorepo::new(vec![
+        ws("svc")
+            .lockfile()
+            .package(pkg("core"))
+            .package(pkg("api").dep("core"))
+            .package(pkg("cli").dep("core")),
+    ]);
+    let full = fs::read_to_string(monorepo.root().join("svc/Cargo.lock")).expect("read lockfile");
+    let (api_entry, api_locked) = locked_edge("api", "core");
+    let (cli_entry, cli_locked) = locked_edge("cli", "core");
+    assert!(
+        full.contains(&api_locked) && full.contains(&cli_locked),
+        "{full}"
+    );
+    let without_api = full.replace(&api_locked, &api_entry);
+    let without_cli = full.replace(&cli_locked, &cli_entry);
+    monorepo.write(
+        "svc/Cargo.lock",
+        &without_api.replace(&cli_locked, &cli_entry),
+    );
+    let base = monorepo.commit("base");
+    monorepo.write("svc/Cargo.lock", &without_api);
+    let pull = monorepo.commit("pull request");
+    monorepo.write("svc/Cargo.lock", &without_cli);
+    let master = monorepo.commit_with_parents("master", &[&base]);
+    monorepo.write("svc/Cargo.lock", &full);
+    monorepo.commit_with_parents("merge", &[&master, &pull]);
+    check_selection(
+        "merge_checkout_attributes_only_the_merged_branch_lockfile_change",
+        &monorepo,
+        "",
+        &["--base", &base, "--head", &pull],
         &["svc/Cargo.lock"],
         &Expect::exact(&[target("svc/cli")]).forbid_global_fail_wide(),
     );

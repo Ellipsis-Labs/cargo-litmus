@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use git2::{IndexAddOption, Repository, Signature, Time};
+use git2::{IndexAddOption, Oid, Repository, Signature, Time};
 use tempfile::TempDir;
 
 use super::env::sanitized_path_without_shim;
@@ -423,6 +423,42 @@ impl Monorepo {
             )
             .expect("commit")
             .to_string()
+    }
+
+    /// Stage everything, commit it with `parents` (commit ids), and check the
+    /// commit out; returns its id. Unlike [`Monorepo::commit`] this can branch
+    /// from an older commit or record a merge.
+    pub fn commit_with_parents(&self, message: &str, parents: &[&str]) -> String {
+        let mut index = self.repo.index().expect("index");
+        index
+            .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+            .expect("stage all");
+        index.write().expect("write index");
+        let tree_id = index.write_tree().expect("write tree");
+        let tree = self.repo.find_tree(tree_id).expect("find tree");
+        let signature = Signature::new(
+            "litmus scenario",
+            "scenario@example.com",
+            &Time::new(1_700_000_000, 0),
+        )
+        .expect("signature");
+        let parents = parents
+            .iter()
+            .map(|id| {
+                self.repo
+                    .find_commit(Oid::from_str(id).expect("commit id"))
+                    .expect("parent commit")
+            })
+            .collect::<Vec<_>>();
+        let parents = parents.iter().collect::<Vec<_>>();
+        let commit = self
+            .repo
+            .commit(None, &signature, &signature, message, &tree, &parents)
+            .expect("commit");
+        self.repo
+            .set_head_detached(commit)
+            .expect("check out commit");
+        commit.to_string()
     }
 
     /// Every package as `workspace/package`, with its repository-relative dir.

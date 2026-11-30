@@ -6,13 +6,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::changed_files::{
     ChangeSource, ChangedFileInput, ChangedLineRange, file_at, merge_changed_file_inputs,
-    repository_root,
+    merge_target, repository_root,
 };
 use crate::config::{ConfiguredInput, LitmusConfig, RuleSelection};
 use crate::error::Result;
 use crate::ferris::{AffectedCrate, AffectedWorkspace, FerrisAffectedReport, FerrisRunner};
 use crate::indexer::{IndexOptions, IndexSummary, build_or_update_index};
-use crate::lockfile::{LockfileChange, lockfile_change};
+use crate::lockfile::{LockfileChange, dependency_change, lockfile_change};
 use crate::model::{
     FileNode, INDEX_VERSION, IncludeOrigin, IndexMetadata, ItemKind, ItemNode, PackageNode, Reach,
     SpanRange, TargetNode,
@@ -138,6 +138,17 @@ pub struct AffectedReport {
     pub current_index: Option<IndexSummary>,
     pub cache_status: CacheStatus,
     pub base_index: Option<IndexReference>,
+    /// Packages with includes litmus cannot resolve. Any changed file that is
+    /// not Rust source also selects them, since they may read it.
+    #[serde(default)]
+    pub uncertain_packages: Vec<UncertainPackageReport>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UncertainPackageReport {
+    pub name: String,
+    pub workspace: String,
+    pub reasons: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -445,9 +456,9 @@ fn compute_affected_internal(
     // An inert file cannot affect a build or test, so it must not reach
     // ferris-wheel either: upstream widens on files it cannot map, which would
     // run workspaces no change can reach. An all-inert change selects nothing
-    // and skips the dependency walk entirely. Attributed lockfiles stay out for
-    // the same reason: ferris-wheel selects every crate in a lockfile's
-    // workspace.
+    // and skips the dependency walk entirely. Attributed lockfiles and
+    // workspace manifests stay out for the same reason: ferris-wheel selects
+    // every crate in their workspace.
     let ferris_files = selected_files
         .iter()
         .filter(|path| {
@@ -491,12 +502,11 @@ fn compute_affected_internal(
         .collect::<BTreeSet<_>>();
     diff.unknown_files
         .retain(|path| !mapped_paths.contains(path.as_str()));
-    // An unattributed lockfile widens its workspace even when a package at the
-    // workspace root owns it.
-    for input in input_explanations
-        .iter()
-        .filter(|input| input.failed_wide && input.kind == InputKind::CargoLock)
-    {
+    // An unattributed lockfile or workspace manifest widens its workspace even
+    // when a package at the workspace root owns it.
+    for input in input_explanations.iter().filter(|input| {
+        input.failed_wide && matches!(input.kind, InputKind::CargoLock | InputKind::CargoManifest)
+    }) {
         if !diff.unknown_files.contains(&input.path) {
             diff.unknown_files.push(input.path.clone());
         }
@@ -579,11 +589,18 @@ fn compute_affected_internal(
     } else {
         REASON_BUILD_FROM_FERRIS_WITH_UNCERTAINTY
     };
-    // A lockfile selects packages for what they resolve or embed, not for the
-    // paths that changed, so the narrowing below, which reasons from the
-    // owners of changed paths, would discard them. That holds whether or not
-    // the lockfile was attributed.
-    let lockfile_changed = !lockfile_selections.is_empty();
+    // A lockfile, or a workspace manifest that changes what members resolve,
+    // selects packages for what they resolve or embed, not for the paths that
+    // changed, so the narrowing below, which reasons from the owners of
+    // changed paths, would discard them. That holds whether or not the file
+    // was attributed: an unattributed one is no longer a known path of the
+    // package that owns or embeds it.
+    let lockfile_changed = lockfile_selections.iter().any(|(path, selection)| {
+        matches!(cargo_input_kind(path), Some((InputKind::CargoLock, _)))
+            || selection
+                .as_ref()
+                .map_or(true, |selection| !selection.packages.is_empty())
+    });
     let mut test_selection = if !lockfile_changed
         && configured_inputs
             .iter()
@@ -640,6 +657,7 @@ fn compute_affected_internal(
         },
         configured_inputs,
         input_explanations,
+        uncertain_packages: uncertain_package_reports(current_metadata),
     }))
 }
 
@@ -820,31 +838,69 @@ fn explain_inputs(
             }
             let (reason, attributed, failed_wide) = match lockfile_selections.get(path) {
                 Some(Ok(selection)) => {
+                    let mut attributed = selection.packages.clone();
+                    // Another workspace that depends on a member by path
+                    // builds it with that member's workspace dependencies,
+                    // but against its own lockfile, so a workspace manifest
+                    // also reaches the member's dependents there.
+                    if kind == InputKind::CargoManifest {
+                        for (package_id, _) in &selection.packages {
+                            for dependent in reverse_package_closure(metadata, package_id) {
+                                if !attributed.iter().any(|(id, _)| *id == dependent) {
+                                    attributed.push((dependent, false));
+                                }
+                            }
+                        }
+                    }
                     let packages_by_id = package_by_id(metadata);
-                    for (package_id, directly_affected) in &selection.packages {
+                    for (package_id, directly_affected) in &attributed {
                         if let Some(package) = packages_by_id.get(package_id) {
                             insert_affected_package(ferris, package, *directly_affected);
                         }
                     }
+                    (lockfile_reason(&kind, selection), attributed, false)
+                }
+                // An unattributed lockfile or workspace manifest governs every
+                // member of its workspace, not only a package whose root
+                // holds it.
+                Some(Err(unattributed)) => {
+                    let mut attributed = Vec::new();
+                    for member in &unattributed.members {
+                        for dependent in reverse_package_closure(metadata, member) {
+                            if !attributed.iter().any(|(id, _)| *id == dependent) {
+                                attributed.push((dependent, false));
+                            }
+                        }
+                    }
+                    let packages_by_id = package_by_id(metadata);
+                    for (package_id, _) in &attributed {
+                        if let Some(package) = packages_by_id.get(package_id) {
+                            insert_affected_package(ferris, package, false);
+                        }
+                    }
                     (
-                        lockfile_reason(selection),
-                        selection.packages.as_slice(),
-                        false,
+                        format!("{reason}; {}", unattributed.reason),
+                        attributed,
+                        true,
                     )
                 }
-                // An unattributed lockfile governs every member of its
-                // workspace, not only a package whose root holds it.
-                Some(Err(uncertainty)) => (format!("{reason}; {uncertainty}"), &[][..], true),
                 None => (
                     reason.to_string(),
-                    &[][..],
+                    Vec::new(),
                     package.is_none() || kind == InputKind::CargoLock,
                 ),
             };
             explanations.push(InputExplanation {
                 cargo_changes,
                 failed_wide,
-                ..input_explanation_for_packages(metadata, path, kind, &reason, readers, attributed)
+                ..input_explanation_for_packages(
+                    metadata,
+                    path,
+                    kind,
+                    &reason,
+                    readers,
+                    &attributed,
+                )
             });
             continue;
         }
@@ -1108,9 +1164,27 @@ fn uncertain_packages(metadata: &IndexMetadata) -> impl Iterator<Item = &Package
         metadata
             .compilation
             .uncertain
-            .binary_search(&package.id)
+            .binary_search_by(|uncertain| uncertain.package_id.as_str().cmp(&package.id))
             .is_ok()
     })
+}
+
+/// Packages litmus cannot fully map, with why, for the report.
+fn uncertain_package_reports(metadata: &IndexMetadata) -> Vec<UncertainPackageReport> {
+    let packages = package_by_id(metadata);
+    metadata
+        .compilation
+        .uncertain
+        .iter()
+        .filter_map(|uncertain| {
+            let package = packages.get(&uncertain.package_id)?;
+            Some(UncertainPackageReport {
+                name: package.name.clone(),
+                workspace: package.workspace.clone(),
+                reasons: uncertain.reasons.clone(),
+            })
+        })
+        .collect()
 }
 
 fn cargo_input_kind(path: &str) -> Option<(InputKind, &'static str)> {
@@ -1383,10 +1457,26 @@ fn insert_affected_package(
     );
 }
 
-/// Changed lockfiles, by path, mapped to the workspace packages a comparison
-/// with the base revision attributes them to, or to the reason none could be
-/// made.
-type LockfileSelections = BTreeMap<String, std::result::Result<LockfileSelection, String>>;
+/// Changed lockfiles and workspace manifests, by path, mapped to the
+/// workspace packages a comparison with the base revision attributes them to,
+/// or to why none could be made.
+type LockfileSelections = BTreeMap<String, std::result::Result<LockfileSelection, Unattributed>>;
+
+/// Why a changed lockfile or workspace manifest could not be attributed.
+#[derive(Clone, Debug)]
+struct Unattributed {
+    reason: String,
+    /// Members of a workspace manifest's workspace, as package ids, whose
+    /// dependents in other workspaces it may also affect.
+    members: Vec<String>,
+}
+
+/// Changed lockfiles and manifests, and the lockfiles of workspaces whose
+/// manifest changed, by path, as read before indexing.
+struct CargoSnapshots {
+    changed: BTreeMap<String, Option<String>>,
+    workspace_lockfiles: BTreeMap<String, Option<String>>,
+}
 
 #[derive(Clone, Debug)]
 struct LockfileSelection {
@@ -1398,43 +1488,126 @@ struct LockfileSelection {
     changed_packages: BTreeSet<String>,
 }
 
-fn snapshot_lockfiles(
-    root: &Path,
-    changed_files: &[ChangedFileInput],
-) -> BTreeMap<String, Option<String>> {
-    changed_files
-        .iter()
-        .filter(|file| {
-            matches!(
-                cargo_input_kind(&file.path),
-                Some((InputKind::CargoLock, _))
-            )
-        })
-        .map(|file| {
-            (
-                file.path.clone(),
-                fs::read_to_string(root.join(&file.path)).ok(),
-            )
-        })
-        .collect()
+fn snapshot_lockfiles(root: &Path, changed_files: &[ChangedFileInput]) -> CargoSnapshots {
+    let read = |path: &str| (path.to_string(), fs::read_to_string(root.join(path)).ok());
+    let mut snapshots = CargoSnapshots {
+        changed: BTreeMap::new(),
+        workspace_lockfiles: BTreeMap::new(),
+    };
+    for file in changed_files {
+        match cargo_input_kind(&file.path) {
+            Some((InputKind::CargoLock, _)) => {
+                snapshots.changed.extend([read(&file.path)]);
+            }
+            Some((InputKind::CargoManifest, _)) => {
+                snapshots.changed.extend([read(&file.path)]);
+                if let Some(directory) = file.path.strip_suffix("Cargo.toml") {
+                    let lockfile = format!("{directory}Cargo.lock");
+                    snapshots.workspace_lockfiles.extend([read(&lockfile)]);
+                }
+            }
+            _ => {}
+        }
+    }
+    snapshots
 }
 
 fn select_lockfile_packages(
     options: &AffectedOptions,
     repo_root: &Path,
     metadata: &IndexMetadata,
-    snapshots: &BTreeMap<String, Option<String>>,
+    snapshots: &CargoSnapshots,
     configured_inputs: &[ConfiguredInput],
 ) -> LockfileSelections {
     snapshots
+        .changed
         .iter()
         .filter(|(path, _)| !configured_inputs.iter().any(|input| input.path == **path))
-        .map(|(path, head)| {
-            (
-                path.clone(),
-                select_lockfile(options, repo_root, metadata, path, head.as_deref()),
-            )
+        .filter_map(|(path, head)| {
+            let selection = match cargo_input_kind(path)?.0 {
+                InputKind::CargoLock => {
+                    select_lockfile(options, repo_root, metadata, path, head.as_deref()).map_err(
+                        |reason| Unattributed {
+                            reason,
+                            members: Vec::new(),
+                        },
+                    )
+                }
+                // A manifest without `[workspace]`, as of a member or a
+                // standalone package, selects its own package instead.
+                InputKind::CargoManifest => {
+                    let declares_workspace = head.as_deref().is_some_and(|head| {
+                        toml::from_str::<toml::Table>(head)
+                            .map_or(true, |manifest| manifest.contains_key("workspace"))
+                    });
+                    if !declares_workspace {
+                        return None;
+                    }
+                    let (workspace, workspace_root) =
+                        workspace_rooted_at(options, metadata, path, "Cargo.toml").ok()?;
+                    select_workspace_manifest(
+                        options,
+                        repo_root,
+                        metadata,
+                        path,
+                        head.as_deref(),
+                        snapshots,
+                    )
+                    .map_err(|reason| {
+                        // Another workspace that depends on a member by path
+                        // builds it with what the member inherits from this
+                        // manifest. Only a change confined to tables that
+                        // apply to builds rooted here, in a manifest whose
+                        // readers are known, leaves those builds alone.
+                        let local =
+                            check_attributable(options, repo_root, metadata, path, workspace_root)
+                                .is_ok()
+                                && compared_copies(options, repo_root, path, head.as_deref())
+                                    .is_ok_and(|copies| {
+                                        copies.iter().all(|(base, head)| {
+                                            changes_only_local_tables(base, head)
+                                        })
+                                    });
+                        Unattributed {
+                            reason,
+                            members: if local {
+                                Vec::new()
+                            } else {
+                                workspace_members(repo_root, metadata, &workspace, workspace_root)
+                            },
+                        }
+                    })
+                }
+                _ => return None,
+            };
+            Some((path.clone(), selection))
         })
+        .collect()
+}
+
+/// Every package that may be a member of the workspace rooted at
+/// `workspace_root`, as package ids. The index places packages by directory,
+/// so this takes in packages beneath it that a nested workspace claims, and
+/// every package when the workspace may list members outside its directory.
+fn workspace_members(
+    repo_root: &Path,
+    metadata: &IndexMetadata,
+    workspace: &AffectedWorkspace,
+    workspace_root: &str,
+) -> Vec<String> {
+    let outside = fs::read_to_string(repo_root.join(workspace_root).join("Cargo.toml"))
+        .ok()
+        .and_then(|manifest| workspace_lists_members_outside_its_directory(&manifest))
+        != Some(false);
+    metadata
+        .packages
+        .iter()
+        .filter(|package| {
+            outside
+                || package.workspace_path == workspace.path
+                || path_is_in_workspace(&package.root_path, workspace_root)
+        })
+        .map(|package| package.id.clone())
         .collect()
 }
 
@@ -1448,12 +1621,231 @@ fn select_lockfile(
     path: &str,
     head: Option<&str>,
 ) -> std::result::Result<LockfileSelection, String> {
-    // `cargo_input_kind` matches any name ending in `Cargo.lock`.
-    let workspace_root = if path == "Cargo.lock" {
+    let (workspace, workspace_root) = workspace_rooted_at(options, metadata, path, "Cargo.lock")?;
+    check_attributable(options, repo_root, metadata, path, workspace_root)?;
+    let mut change = LockfileChange::default();
+    for (base, head) in compared_copies(options, repo_root, path, head)? {
+        change.merge(lockfile_change(&base, &head).map_err(|uncertainty| uncertainty.to_string())?);
+    }
+    let packages = members_reached(&metadata.packages, &workspace.path, workspace_root, &change)?;
+    // Every locked package is in the closure of some workspace member, so a
+    // change that reaches none of them was not understood.
+    if packages.is_empty() && !change.changed_packages.is_empty() {
+        return Err("its changes reach no indexed member of its workspace".to_string());
+    }
+    Ok(LockfileSelection {
+        packages,
+        changed_packages: change.changed_packages,
+    })
+}
+
+/// A workspace manifest changed only in `[workspace.dependencies]`, or in
+/// the keys of the package at its root, affects the members whose resolved
+/// closure contains a package a changed entry names, before or after the
+/// change. A changed version or source shows in the lockfile, but a changed
+/// feature does not, so the closure comes from the working-tree lockfile,
+/// which the selected tests build against. Any other change to the manifest
+/// can reach every member.
+fn select_workspace_manifest(
+    options: &AffectedOptions,
+    repo_root: &Path,
+    metadata: &IndexMetadata,
+    path: &str,
+    head: Option<&str>,
+    snapshots: &CargoSnapshots,
+) -> std::result::Result<LockfileSelection, String> {
+    let (workspace, workspace_root) = workspace_rooted_at(options, metadata, path, "Cargo.toml")?;
+    check_attributable(options, repo_root, metadata, path, workspace_root)?;
+    let mut names = BTreeSet::new();
+    for (base, head) in compared_copies(options, repo_root, path, head)? {
+        names.extend(changed_workspace_dependencies(&base, &head)?);
+    }
+    if names.is_empty() {
+        return Ok(LockfileSelection {
+            packages: Vec::new(),
+            changed_packages: names,
+        });
+    }
+    let lockfile_path = format!(
+        "{}Cargo.lock",
+        path.strip_suffix("Cargo.toml").unwrap_or_default()
+    );
+    let lockfile = fs::read_to_string(repo_root.join(&lockfile_path))
+        .map_err(|_| "its workspace lockfile is not readable".to_string())?;
+    // Indexing runs `cargo metadata`, which rewrites a lockfile that no longer
+    // matches its manifests, so the lockfile must be the one read before.
+    if snapshots.workspace_lockfiles.get(&lockfile_path) != Some(&Some(lockfile.clone())) {
+        return Err("its workspace lockfile changed on disk while the index was built".to_string());
+    }
+    // The lockfile must be the copy the change ends at, as for its own
+    // attribution when the change includes it, and otherwise the checked-out
+    // copy: a rewrite left in the working tree resolves packages the change
+    // does not show.
+    if snapshots.changed.contains_key(&lockfile_path) {
+        compared_copies(options, repo_root, &lockfile_path, Some(&lockfile))
+            .map_err(|reason| format!("its workspace lockfile cannot be compared: {reason}"))?;
+    } else if file_at(repo_root, Some("HEAD"), &lockfile_path).as_deref() != Some(lockfile.as_str())
+    {
+        return Err("its workspace lockfile differs from the checked-out copy".to_string());
+    }
+    let change =
+        dependency_change(&lockfile, &names).map_err(|uncertainty| uncertainty.to_string())?;
+    let packages = members_reached(&metadata.packages, &workspace.path, workspace_root, &change)?;
+    if packages.is_empty() && !change.changed_packages.is_empty() {
+        return Err("its changes reach no indexed member of its workspace".to_string());
+    }
+    Ok(LockfileSelection {
+        packages,
+        changed_packages: names,
+    })
+}
+
+/// Top-level manifest keys that configure the package a manifest declares.
+/// The package owning the manifest is selected for them like any package
+/// whose manifest changed.
+const PACKAGE_MANIFEST_KEYS: &[&str] = &[
+    "package",
+    "lib",
+    "bin",
+    "example",
+    "test",
+    "bench",
+    "dependencies",
+    "dev-dependencies",
+    "dev_dependencies",
+    "build-dependencies",
+    "build_dependencies",
+    "target",
+    "features",
+    "badges",
+    "lints",
+];
+
+/// The packages named by the `[workspace.dependencies]` entries that differ
+/// between two copies of a workspace manifest, or why a difference outside
+/// them and the root package's keys rules attribution out. An entry names its
+/// package under `package`, or else under its own key. An added or removed
+/// entry changes no build on its own: a member starts or stops inheriting it
+/// only by changing its own manifest, which is an input of its own.
+fn changed_workspace_dependencies(
+    base: &str,
+    head: &str,
+) -> std::result::Result<BTreeSet<String>, String> {
+    let parse = |manifest: &str| {
+        toml::from_str::<toml::Table>(manifest).map_err(|_| "it does not parse".to_string())
+    };
+    let (mut base, mut head) = (parse(base)?, parse(head)?);
+    let base_entries = take_workspace_dependencies(&mut base)?;
+    let head_entries = take_workspace_dependencies(&mut head)?;
+    strip_package_keys(&mut base);
+    strip_package_keys(&mut head);
+    if base != head {
+        return Err("it changes more than [workspace.dependencies]".to_string());
+    }
+    let mut names = BTreeSet::new();
+    for (key, base_entry) in &base_entries {
+        let Some(head_entry) = head_entries.get(key) else {
+            continue;
+        };
+        if base_entry == head_entry {
+            continue;
+        }
+        for entry in [base_entry, head_entry] {
+            let package = match entry {
+                toml::Value::String(_) => Some(key.as_str()),
+                toml::Value::Table(entry) => match entry.get("package") {
+                    None => Some(key.as_str()),
+                    Some(package) => package.as_str(),
+                },
+                _ => None,
+            };
+            let package = package
+                .ok_or_else(|| format!("its workspace dependency {key} names no package"))?;
+            names.insert(package.to_string());
+        }
+    }
+    Ok(names)
+}
+
+/// Removes the keys that configure the package a manifest declares, keeping
+/// whether it declares one and its `edition` and `resolver`, which set feature
+/// resolution for the whole workspace.
+fn strip_package_keys(manifest: &mut toml::Table) {
+    let resolution = manifest
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .map(|package| {
+            package
+                .iter()
+                .filter(|(key, _)| matches!(key.as_str(), "edition" | "resolver"))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect::<toml::Table>()
+        });
+    for key in PACKAGE_MANIFEST_KEYS {
+        manifest.remove(*key);
+    }
+    if let Some(resolution) = resolution {
+        manifest.insert("package".to_string(), toml::Value::Table(resolution));
+    }
+}
+
+/// Whether two copies of a workspace manifest differ only in the keys of the
+/// package at its root or in tables that apply only to builds rooted in its
+/// workspace, so that a package another workspace builds by path is unaffected.
+fn changes_only_local_tables(base: &str, head: &str) -> bool {
+    let local = |manifest: &str| {
+        let mut manifest = toml::from_str::<toml::Table>(manifest).ok()?;
+        for key in PACKAGE_MANIFEST_KEYS
+            .iter()
+            .chain(&["profile", "patch", "replace"])
+        {
+            manifest.remove(*key);
+        }
+        if let Some(workspace) = manifest
+            .get_mut("workspace")
+            .and_then(toml::Value::as_table_mut)
+        {
+            for key in ["resolver", "default-members", "metadata"] {
+                workspace.remove(key);
+            }
+        }
+        Some(manifest)
+    };
+    matches!((local(base), local(head)), (Some(base), Some(head)) if base == head)
+}
+
+/// Removes a manifest's `[workspace.dependencies]` and returns its entries.
+fn take_workspace_dependencies(
+    manifest: &mut toml::Table,
+) -> std::result::Result<toml::Table, String> {
+    let Some(workspace) = manifest.get_mut("workspace") else {
+        return Ok(toml::Table::new());
+    };
+    let workspace = workspace
+        .as_table_mut()
+        .ok_or("its [workspace] is not a table")?;
+    match workspace.remove("dependencies") {
+        None => Ok(toml::Table::new()),
+        Some(toml::Value::Table(entries)) => Ok(entries),
+        Some(_) => Err("its [workspace.dependencies] is not a table".to_string()),
+    }
+}
+
+/// The indexed workspace whose root holds `path`, a file named `file_name`,
+/// with that root relative to the repository.
+fn workspace_rooted_at<'a>(
+    options: &AffectedOptions,
+    metadata: &IndexMetadata,
+    path: &'a str,
+    file_name: &str,
+) -> std::result::Result<(AffectedWorkspace, &'a str), String> {
+    // `cargo_input_kind` matches any name ending in `file_name`.
+    let workspace_root = if path == file_name {
         ""
     } else {
-        path.strip_suffix("/Cargo.lock")
-            .ok_or("it is not named Cargo.lock")?
+        path.strip_suffix(file_name)
+            .and_then(|directory| directory.strip_suffix('/'))
+            .ok_or_else(|| format!("it is not named {file_name}"))?
     };
     let workspace = indexed_workspaces(metadata)
         .into_iter()
@@ -1462,8 +1854,20 @@ fn select_lockfile(
             workspace_path == workspace_root || (workspace_root.is_empty() && workspace_path == ".")
         })
         .ok_or("it is not at the root of an indexed workspace")?;
+    Ok((workspace, workspace_root))
+}
+
+/// Why packages a file at the root of the workspace at `workspace_root`
+/// affects cannot be told from the index, if they can't.
+fn check_attributable(
+    options: &AffectedOptions,
+    repo_root: &Path,
+    metadata: &IndexMetadata,
+    path: &str,
+    workspace_root: &str,
+) -> std::result::Result<(), String> {
     // Sources are indexed only beneath the analysis root, so the packages
-    // that embed the lockfile are known only when the root takes in the whole
+    // that embed the file are known only when the root takes in the whole
     // workspace.
     if !analysis_root_contains(&options.root, repo_root, workspace_root) {
         return Err("the analysis root does not contain its whole workspace".to_string());
@@ -1481,8 +1885,8 @@ fn select_lockfile(
         }
         None => return Err("its workspace manifest is not readable".to_string()),
     }
-    // A source that embeds the lockfile but that no package is known to
-    // compile may be compiled by packages litmus cannot see.
+    // A source that embeds the file but that no package is known to compile
+    // may be compiled by packages litmus cannot see.
     if metadata.source_dependencies.iter().any(|dependency| {
         dependency.origin == IncludeOrigin::File
             && dependency.target_path == path
@@ -1490,6 +1894,17 @@ fn select_lockfile(
     }) {
         return Err("a source file no known package compiles embeds it".to_string());
     }
+    Ok(())
+}
+
+/// The copies of `path` to compare, each as `(base, head)`, given `head`, its
+/// working-tree contents when the index was built.
+fn compared_copies(
+    options: &AffectedOptions,
+    repo_root: &Path,
+    path: &str,
+    head: Option<&str>,
+) -> std::result::Result<Vec<(String, String)>, String> {
     let head = head.ok_or("it is missing from the working tree")?;
     if fs::read_to_string(repo_root.join(path)).ok().as_deref() != Some(head) {
         return Err("it changed on disk while the index was built".to_string());
@@ -1498,6 +1913,8 @@ fn select_lockfile(
     // measured change ends at: an uncommitted or unstaged rewrite cannot
     // stand in for it.
     let mut heads = vec![head.to_string()];
+    // The revision the checkout is compared against, when not the base.
+    let mut checkout_base = None;
     let base_revision = match &options.change_source {
         Some(ChangeSource::Worktree) => "HEAD",
         Some(ChangeSource::Staged) => {
@@ -1522,11 +1939,14 @@ fn select_lockfile(
             }
             // The checkout may differ from the named head (CI commonly tests
             // a merge commit while naming the pull request's head), in which
-            // case the lockfile is attributed for both.
+            // case the file is attributed for both. A merge of the named head
+            // is compared with the commit it merged into, so changes already
+            // on that branch are not attributed to this one.
             let requested = file_at(repo_root, Some(revision), path)
                 .ok_or("the head revision has no readable copy")?;
             if requested != head {
                 heads.push(requested);
+                checkout_base = merge_target(repo_root, revision);
             }
             base
         }
@@ -1534,25 +1954,24 @@ fn select_lockfile(
     };
     let base = file_at(repo_root, Some(base_revision), path)
         .ok_or("the base revision has no readable copy")?;
-    // A lockfile named as changed that is the same over the range was not
-    // changed by what the range measures, so the range cannot explain it.
+    // A file named as changed that is the same over the range was not changed
+    // by what the range measures, so the range cannot explain it.
     if heads.iter().all(|head| *head == base) {
         return Err("it does not differ from the base revision".to_string());
     }
-    let mut change = LockfileChange::default();
-    for head in &heads {
-        change.merge(lockfile_change(&base, head).map_err(|uncertainty| uncertainty.to_string())?);
-    }
-    let packages = members_reached(&metadata.packages, &workspace.path, workspace_root, &change)?;
-    // Every locked package is in the closure of some workspace member, so a
-    // change that reaches none of them was not understood.
-    if packages.is_empty() && !change.changed_packages.is_empty() {
-        return Err("its changes reach no indexed member of its workspace".to_string());
-    }
-    Ok(LockfileSelection {
-        packages,
-        changed_packages: change.changed_packages,
-    })
+    let checkout_base = match checkout_base {
+        Some(revision) => file_at(repo_root, Some(&revision), path)
+            .ok_or("the merged-into revision has no readable copy")?,
+        None => base.clone(),
+    };
+    Ok(heads
+        .into_iter()
+        .enumerate()
+        .map(|(index, head)| {
+            let base = if index == 0 { &checkout_base } else { &base };
+            (base.clone(), head)
+        })
+        .collect())
 }
 
 /// The indexed packages of the workspace at `workspace_path` that a lockfile
@@ -1620,11 +2039,18 @@ fn workspace_lists_members_outside_its_directory(manifest: &str) -> Option<bool>
     Some(outside)
 }
 
-fn lockfile_reason(selection: &LockfileSelection) -> String {
+fn lockfile_reason(kind: &InputKind, selection: &LockfileSelection) -> String {
     const LISTED_CHANGES: usize = 10;
     let changed = &selection.changed_packages;
+    let manifest = *kind == InputKind::CargoManifest;
     if changed.is_empty() {
-        return "lockfile changes leave every locked package as it was".to_string();
+        return if manifest {
+            "workspace manifest changes leave every workspace dependency as it was, so they select \
+             only the packages that own or read the manifest"
+        } else {
+            "lockfile changes leave every locked package as it was"
+        }
+        .to_string();
     }
     let mut listed = changed
         .iter()
@@ -1635,10 +2061,17 @@ fn lockfile_reason(selection: &LockfileSelection) -> String {
     if changed.len() > LISTED_CHANGES {
         listed.push_str(&format!(", and {} more", changed.len() - LISTED_CHANGES));
     }
-    format!(
-        "lockfile changes ({listed}) select the workspace packages whose locked dependency \
-         closure contains a changed package"
-    )
+    if manifest {
+        format!(
+            "workspace dependency changes ({listed}) select the workspace packages whose locked \
+             dependency closure contains a changed dependency"
+        )
+    } else {
+        format!(
+            "lockfile changes ({listed}) select the workspace packages whose locked dependency \
+             closure contains a changed package"
+        )
+    }
 }
 
 fn insert_affected_workspace(ferris: &mut FerrisAffectedReport, workspace: AffectedWorkspace) {
@@ -1736,7 +2169,7 @@ fn normalize_path(path: &str) -> String {
         .to_string()
 }
 
-fn path_is_in_workspace(path: &str, workspace_path: &str) -> bool {
+pub(crate) fn path_is_in_workspace(path: &str, workspace_path: &str) -> bool {
     workspace_path.is_empty()
         || workspace_path == "."
         || path == workspace_path
@@ -1783,6 +2216,7 @@ fn global_fail_wide_report(
         nextest_validation: NextestValidation::Skipped,
         configured_inputs: Vec::new(),
         input_explanations: Vec::new(),
+        uncertain_packages: Vec::new(),
     }))
 }
 
@@ -1819,6 +2253,7 @@ struct ReportFromFerris<'a> {
     nextest_validation: NextestValidation,
     configured_inputs: Vec<ConfiguredInput>,
     input_explanations: Vec<InputExplanation>,
+    uncertain_packages: Vec<UncertainPackageReport>,
 }
 
 fn report_from_ferris(input: ReportFromFerris<'_>) -> AffectedReport {
@@ -1835,6 +2270,7 @@ fn report_from_ferris(input: ReportFromFerris<'_>) -> AffectedReport {
         nextest_validation,
         configured_inputs,
         input_explanations,
+        uncertain_packages,
     } = input;
     let workspace_selections = workspace_selections(
         &ferris.affected_workspaces,
@@ -1869,6 +2305,7 @@ fn report_from_ferris(input: ReportFromFerris<'_>) -> AffectedReport {
         current_index,
         cache_status,
         base_index,
+        uncertain_packages,
     }
 }
 
@@ -4185,6 +4622,72 @@ mod platform;
         assert!(!manifest_edit_is_inert(Some(manifest), &[range(3, 3)]));
         assert!(!manifest_edit_is_inert(Some(manifest), &[]));
         assert!(!manifest_edit_is_inert(None, &[range(5, 5)]));
+    }
+
+    #[test]
+    fn workspace_dependency_changes_name_the_packages_of_changed_entries() {
+        let base = "[workspace]\nmembers = [\"a\"]\n\n[workspace.dependencies]\nserde = \
+                    \"1\"\ntokio = \"1\"\nrenamed = { package = \"real\", version = \"1\" }\n";
+        let head = "[workspace]\nmembers = [\"a\"] # comment\n\n[workspace.dependencies]\nserde = \
+                    \"1\"\ntokio = { version = \"1\", features = [\"rt\"] }\nrenamed = { package \
+                    = \"other\", version = \"1\" }\nadded = \"2\"\n";
+        assert_eq!(
+            changed_workspace_dependencies(base, head),
+            Ok(["other", "real", "tokio"].map(String::from).into())
+        );
+        let root_package = format!("[package]\nname = \"root\"\nversion = \"0.1.0\"\n\n{base}");
+        assert_eq!(
+            changed_workspace_dependencies(
+                &root_package,
+                &format!(
+                    "{}\n[dependencies]\nserde = \"1\"\n",
+                    root_package.replace("0.1.0", "0.2.0")
+                )
+            ),
+            Ok(BTreeSet::new())
+        );
+        assert_eq!(
+            changed_workspace_dependencies(base, &format!("{base}# comment only\n")),
+            Ok(BTreeSet::new())
+        );
+        assert!(
+            changed_workspace_dependencies(
+                base,
+                &format!("{base}\n[profile.dev]\nopt-level = 1\n")
+            )
+            .is_err()
+        );
+        assert!(
+            changed_workspace_dependencies(base, &base.replace("[\"a\"]", "[\"a\", \"b\"]"))
+                .is_err()
+        );
+        let edition = |edition: &str| {
+            format!("[package]\nname = \"root\"\nedition = \"{edition}\"\n\n{base}")
+        };
+        assert!(changed_workspace_dependencies(&edition("2018"), &edition("2021")).is_err());
+        assert!(changed_workspace_dependencies(&edition("2021"), base).is_err());
+        assert!(changes_only_local_tables(
+            &edition("2021"),
+            &format!("{}\n[profile.dev]\nopt-level = 1\n", edition("2024"))
+        ));
+        assert!(!changes_only_local_tables(
+            base,
+            &base.replace(
+                "[workspace.dependencies]",
+                "[workspace.package]\nversion = \"1.0.0\"\n\n[workspace.dependencies]"
+            )
+        ));
+        assert!(!changes_only_local_tables(
+            base,
+            &base.replace("[\"a\"]", "[\"a\", \"b\"]")
+        ));
+        assert!(
+            changed_workspace_dependencies(
+                base,
+                &base.replace("serde = \"1\"", "serde = { package = 1 }")
+            )
+            .is_err()
+        );
     }
 
     #[test]
