@@ -36,6 +36,7 @@
 //!         changed_files: changes.files,
 //!         base_cache: None,
 //!         current_cache: None,
+//!         change_source: Some(changes.source),
 //!     },
 //!     &CommandFerrisRunner,
 //! )?;
@@ -50,6 +51,7 @@ pub mod affected;
 pub mod cargo_graph;
 pub mod changed_files;
 pub mod cli;
+pub mod compilation;
 pub mod config;
 pub mod discovery;
 pub mod error;
@@ -57,6 +59,7 @@ pub mod explain;
 pub mod ferris;
 pub mod indexer;
 pub mod inert;
+pub mod lockfile;
 pub mod model;
 pub mod nextest;
 pub mod parser;

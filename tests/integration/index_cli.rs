@@ -3,7 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use cargo_litmus::affected::{
-    AffectedOptions, AffectedReport, InputKind, NextestValidation, compute_affected,
+    AffectedOptions, AffectedReport, InputKind, NextestCommandMode, NextestValidation,
+    compute_affected,
 };
 use cargo_litmus::changed_files::ChangedFileInput;
 use cargo_litmus::explain::ExplainReport;
@@ -11,7 +12,6 @@ use cargo_litmus::ferris::{AffectedCrate, AffectedWorkspace, FerrisAffectedRepor
 use cargo_litmus::indexer::{
     IndexMode, IndexOptions, build_index, build_or_update_index, defaulted_cache_path,
 };
-use cargo_litmus::model::EdgeKind;
 use git2::Repository;
 use tempfile::TempDir;
 
@@ -53,14 +53,14 @@ fn indexes_tracked_rust_files_and_writes_default_cache() {
     assert!(Path::new(&summary.cache_path).exists());
     assert!(
         metadata
-            .edges
+            .module_declarations
             .iter()
-            .any(|edge| edge.kind == EdgeKind::ModuleDeclares)
+            .any(|declaration| declaration.name == "foo")
     );
 }
 
 #[test]
-fn conditional_module_paths_reach_every_possible_source() {
+fn conditional_module_paths_record_every_alternative() {
     let repo = tracked_repo(&[
         (
             "src/lib.rs",
@@ -74,36 +74,13 @@ fn conditional_module_paths_reach_every_possible_source() {
         cache_path: None,
     })
     .unwrap();
-    let module = metadata
-        .items
+    let declaration = metadata
+        .module_declarations
         .iter()
-        .find(|item| {
-            item.name == "platform"
-                && item.file_id
-                    == metadata
-                        .files
-                        .iter()
-                        .find(|file| file.path == "src/lib.rs")
-                        .unwrap()
-                        .id
-        })
+        .find(|declaration| declaration.name == "platform")
         .unwrap();
-    for path in ["src/unix.rs", "src/platform.rs"] {
-        let file = metadata
-            .files
-            .iter()
-            .find(|file| file.path == path)
-            .unwrap();
-        assert!(
-            metadata
-                .edges
-                .iter()
-                .any(|edge| edge.kind == EdgeKind::ModuleDeclares
-                    && edge.from == module.id
-                    && edge.to == file.id),
-            "missing module edge to {path}"
-        );
-    }
+    assert_eq!(declaration.paths, vec!["unix.rs"]);
+    assert!(!declaration.unconditional_path);
 }
 
 #[test]
@@ -570,6 +547,7 @@ fn affected_uses_ferris_ripples_for_package_selection() {
             changed_files: Vec::new(),
             base_cache: None,
             current_cache: None,
+            change_source: None,
         },
         &MockFerrisRunner::default(),
     )
@@ -603,6 +581,7 @@ fn affected_uses_warm_base_cache_for_file_diagnostics() {
             changed_files: Vec::new(),
             base_cache: Some(base_cache),
             current_cache: Some(current_cache.clone()),
+            change_source: None,
         },
         &MockFerrisRunner::default(),
     )
@@ -675,9 +654,9 @@ fn incremental_index_reuses_unchanged_files_and_reparses_changed_files() {
     );
     assert!(
         metadata
-            .edges
+            .module_declarations
             .iter()
-            .any(|edge| edge.kind == EdgeKind::ModuleDeclares && edge.to == foo.id)
+            .any(|declaration| declaration.file_id == root.id && declaration.name == "foo")
     );
 }
 
@@ -872,6 +851,7 @@ fn arbitrary_package_root_input_selects_package_without_uncertainty() {
             changed_files: Vec::new(),
             base_cache: None,
             current_cache: None,
+            change_source: None,
         },
         &MultiWorkspaceFerrisRunner,
     )
@@ -922,6 +902,7 @@ fn included_repository_input_maps_back_to_owning_package() {
             changed_files: Vec::new(),
             base_cache: None,
             current_cache: None,
+            change_source: None,
         },
         &MultiWorkspaceFerrisRunner,
     )
@@ -965,6 +946,7 @@ fn indexed_included_rust_source_selects_consuming_package() {
             changed_files: Vec::new(),
             base_cache: None,
             current_cache: None,
+            change_source: None,
         },
         &MockFerrisRunner::default(),
     )
@@ -1000,6 +982,7 @@ fn cargo_config_is_reported_distinctly_and_fails_wide() {
             changed_files: Vec::new(),
             base_cache: None,
             current_cache: None,
+            change_source: None,
         },
         &MultiWorkspaceFerrisRunner,
     )
@@ -1038,6 +1021,7 @@ fn rust_toolchain_is_reported_distinctly_and_fails_wide() {
             changed_files: Vec::new(),
             base_cache: None,
             current_cache: None,
+            change_source: None,
         },
         &MultiWorkspaceFerrisRunner,
     )
@@ -1110,6 +1094,7 @@ fn configured_non_rust_input_selects_named_package_without_uncertainty() {
             changed_files: Vec::new(),
             base_cache: None,
             current_cache: None,
+            change_source: None,
         },
         &MockFerrisRunner::default(),
     )
@@ -1161,6 +1146,7 @@ fn configured_package_input_selects_reverse_dependents() {
             changed_files: Vec::new(),
             base_cache: None,
             current_cache: None,
+            change_source: None,
         },
         &MockFerrisRunner::default(),
     )
@@ -1224,6 +1210,7 @@ fn configured_input_is_not_dropped_by_mixed_test_only_selection() {
             changed_files: Vec::new(),
             base_cache: None,
             current_cache: None,
+            change_source: None,
         },
         &MockFerrisRunner::default(),
     )
@@ -1261,6 +1248,7 @@ fn generated_output_without_static_relationship_remains_uncertain() {
             changed_files: Vec::new(),
             base_cache: None,
             current_cache: None,
+            change_source: None,
         },
         &MultiWorkspaceFerrisRunner,
     )
@@ -1283,6 +1271,7 @@ fn affected_unknown_file_outside_affected_workspaces_fails_globally() {
             changed_files: Vec::new(),
             base_cache: None,
             current_cache: None,
+            change_source: None,
         },
         &MultiWorkspaceFerrisRunner,
     )
@@ -1309,6 +1298,7 @@ fn affected_missing_file_fails_wide() {
             changed_files: Vec::new(),
             base_cache: None,
             current_cache: None,
+            change_source: None,
         },
         &MockFerrisRunner::default(),
     )
@@ -1330,6 +1320,7 @@ fn affected_malformed_current_source_fails_wide() {
             changed_files: Vec::new(),
             base_cache: None,
             current_cache: None,
+            change_source: None,
         },
         &MockFerrisRunner::default(),
     )
@@ -1476,6 +1467,7 @@ fn root_path_affected(
             changed_files: Vec::new(),
             base_cache: None,
             current_cache: None,
+            change_source: None,
         },
         runner,
     )
@@ -1529,6 +1521,7 @@ fn root_package_cfg_test_module_keeps_qualified_filter() {
             }],
             base_cache: None,
             current_cache: None,
+            change_source: None,
         },
         &runner,
     )
@@ -1587,5 +1580,15 @@ fn workspace_lockfile_retains_dependent_tests_for_root_and_nested_packages() {
         index.write().unwrap();
         let report = root_path_affected(&repo, &runner, path);
         assert_root_path_selection(&report, &["root-library", "downstream"]);
+        // Without a base revision the lockfile is not attributed, so it widens
+        // the workspace its root package shares with every member.
+        assert!(
+            report
+                .nextest_commands
+                .iter()
+                .all(|command| command.mode == NextestCommandMode::WorkspaceWide),
+            "{:?}",
+            report.nextest_commands
+        );
     }
 }

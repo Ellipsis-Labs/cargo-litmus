@@ -7,6 +7,7 @@ use git2::Repository;
 
 use crate::error::{LitmusError, Result};
 use crate::model::{IndexMetadata, PackageDependency, PackageNode, TargetNode};
+use crate::parser::normalize_lexical_path;
 
 #[derive(Clone, Debug, Default)]
 pub struct CargoGraph {
@@ -312,6 +313,8 @@ fn normalize_metadata_path(root: &Path, path: &Path) -> String {
     };
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let relative = absolute.strip_prefix(&root).unwrap_or(&absolute);
+    // Cargo reports a custom target path as written, `..` and all.
+    let relative = normalize_lexical_path(relative).unwrap_or_else(|| relative.to_path_buf());
     normalize_path(&relative.to_string_lossy())
 }
 
@@ -371,4 +374,17 @@ fn target_id(package_id: &str, name: &str, src_path: &str) -> String {
     blake3::hash(format!("target\0{package_id}\0{name}\0{src_path}").as_bytes())
         .to_hex()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_paths_resolve_parent_components() {
+        let root = Path::new("/nonexistent/repo");
+        let path = Path::new("/nonexistent/repo/svc/audit/../helper/src/lib.rs");
+
+        assert_eq!(normalize_metadata_path(root, path), "svc/helper/src/lib.rs");
+    }
 }

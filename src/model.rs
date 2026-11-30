@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
-pub const INDEX_VERSION: u32 = 10;
+pub const INDEX_VERSION: u32 = 11;
 
 #[derive(
     Archive, RkyvDeserialize, RkyvSerialize, Clone, Debug, Deserialize, PartialEq, Serialize,
@@ -25,6 +25,8 @@ pub struct IndexMetadata {
     pub module_declarations: Vec<ModuleDeclarationNode>,
     pub source_dependencies: Vec<SourceDependencyNode>,
     pub edges: Vec<Edge>,
+    /// Which packages compile each file, derived from the facts above.
+    pub compilation: CompilationIndex,
 }
 
 impl IndexMetadata {
@@ -43,15 +45,18 @@ impl IndexMetadata {
                 .then_with(|| a.depends_on_path.cmp(&b.depends_on_path))
         });
         self.module_declarations.sort_by(|a, b| {
-            a.from_item_id
-                .cmp(&b.from_item_id)
-                .then_with(|| a.target_paths.cmp(&b.target_paths))
+            a.file_id
+                .cmp(&b.file_id)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.scopes.cmp(&b.scopes))
+                .then_with(|| a.paths.cmp(&b.paths))
         });
         self.source_dependencies.sort_by(|a, b| {
             a.source_path
                 .cmp(&b.source_path)
                 .then_with(|| a.target_path.cmp(&b.target_path))
                 .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.origin.cmp(&b.origin))
         });
         self.edges.sort_by(|a, b| {
             a.from
@@ -70,13 +75,115 @@ impl IndexMetadata {
     }
 }
 
+/// The files each package compiles, found by walking forward from every Cargo
+/// target root the way rustc resolves modules and includes.
+#[derive(
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+    Clone,
+    Debug,
+    Default,
+    Deserialize,
+    PartialEq,
+    Serialize,
+)]
+pub struct CompilationIndex {
+    /// Sorted by path.
+    pub readers: Vec<FileReaders>,
+    /// Ids of packages that compile inputs litmus cannot identify, sorted.
+    pub uncertain: Vec<String>,
+}
+
+impl CompilationIndex {
+    pub fn readers(&self, path: &str) -> Option<&FileReaders> {
+        self.readers
+            .binary_search_by(|readers| readers.path.as_str().cmp(path))
+            .ok()
+            .map(|index| &self.readers[index])
+    }
+}
+
+#[derive(
+    Archive, RkyvDeserialize, RkyvSerialize, Clone, Debug, Deserialize, PartialEq, Serialize,
+)]
+pub struct FileReaders {
+    pub path: String,
+    /// Packages that compile the file, through a target or as the directory
+    /// owner of a source that reaches it.
+    pub package_ids: Vec<String>,
+    /// Targets whose module tree reaches the file.
+    pub target_ids: Vec<String>,
+    pub reaches: Vec<Reach>,
+}
+
+/// How a file is reached from the source that compiles it.
+#[derive(
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    /// A Cargo target's root source.
+    TargetRoot,
+    /// A source walked from because its directory belongs to a package.
+    DirectoryOwner,
+    /// An out-of-line `mod name;` at its default location.
+    Module,
+    /// A module loaded through `#[path]`.
+    PathModule,
+    /// A source spliced in by `include!`.
+    Include,
+    /// A file embedded by `include_str!` or `include_bytes!`.
+    IncludedData,
+}
+
 #[derive(
     Archive, RkyvDeserialize, RkyvSerialize, Clone, Debug, Deserialize, PartialEq, Serialize,
 )]
 pub struct SourceDependencyNode {
     pub source_path: String,
+    /// The included path: repository-relative for `File`, relative to the
+    /// compiling package's root for `ManifestDir`, and a description of why it
+    /// cannot be resolved for `Opaque`.
     pub target_path: String,
     pub kind: SourceDependencyKind,
+    pub origin: IncludeOrigin,
+}
+
+/// How an include macro names its file.
+#[derive(
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum IncludeOrigin {
+    /// A string literal, relative to the including file's directory.
+    File,
+    /// `concat!(env!("CARGO_MANIFEST_DIR"), "/...")`.
+    ManifestDir,
+    /// An argument litmus cannot resolve, so the included file is unknown.
+    Opaque,
 }
 
 #[derive(
@@ -94,7 +201,6 @@ pub struct SourceDependencyNode {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum SourceDependencyKind {
-    PathModule,
     Include,
     IncludeStr,
     IncludeBytes,
@@ -105,8 +211,42 @@ pub enum SourceDependencyKind {
 )]
 pub struct ModuleDeclarationNode {
     pub file_id: String,
-    pub from_item_id: String,
-    pub target_paths: Vec<String>,
+    /// The declared module's name, without any `r#` prefix.
+    pub name: String,
+    /// The inline modules and blocks enclosing the declaration, outermost
+    /// first. They decide which directory the module file is looked up in.
+    pub scopes: Vec<ModuleScope>,
+    /// Every literal `#[path]` value, including `cfg_attr` alternatives,
+    /// unresolved.
+    pub paths: Vec<String>,
+    /// Whether a plain `#[path]` applies, which rules out the default
+    /// `name.rs` and `name/mod.rs` locations.
+    pub unconditional_path: bool,
+}
+
+#[derive(
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+    Clone,
+    Debug,
+    Deserialize,
+    Eq,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ModuleScope {
+    /// An inline `mod name { ... }`, with its own `#[path]` values.
+    Inline {
+        name: String,
+        paths: Vec<String>,
+        unconditional_path: bool,
+    },
+    /// A block, such as a function body.
+    Block,
 }
 
 #[derive(
@@ -250,5 +390,4 @@ pub struct Edge {
 )]
 pub enum EdgeKind {
     Contains,
-    ModuleDeclares,
 }

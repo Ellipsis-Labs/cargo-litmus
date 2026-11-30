@@ -1,17 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::changed_files::{ChangedFileInput, ChangedLineRange, merge_changed_file_inputs};
+use crate::changed_files::{
+    ChangeSource, ChangedFileInput, ChangedLineRange, file_at, merge_changed_file_inputs,
+    repository_root,
+};
 use crate::config::{ConfiguredInput, LitmusConfig, RuleSelection};
 use crate::error::Result;
 use crate::ferris::{AffectedCrate, AffectedWorkspace, FerrisAffectedReport, FerrisRunner};
 use crate::indexer::{IndexOptions, IndexSummary, build_or_update_index};
+use crate::lockfile::{LockfileChange, lockfile_change};
 use crate::model::{
-    FileNode, INDEX_VERSION, IndexMetadata, ItemKind, ItemNode, PackageNode, SourceDependencyKind,
-    SpanRange,
+    FileNode, INDEX_VERSION, IncludeOrigin, IndexMetadata, ItemKind, ItemNode, PackageNode, Reach,
+    SpanRange, TargetNode,
 };
 use crate::nextest::{CommandNextestRunner, NextestRunner};
 use crate::storage::load_index;
@@ -46,6 +50,11 @@ pub struct AffectedOptions {
     pub changed_files: Vec<ChangedFileInput>,
     pub base_cache: Option<PathBuf>,
     pub current_cache: Option<PathBuf>,
+    /// The Git change set the changes came from, when known. A changed
+    /// `Cargo.lock` is attributed to packages by comparing its copy at the
+    /// change set's base with the working tree's; without one, the lockfile
+    /// falls back to its owner.
+    pub change_source: Option<ChangeSource>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -346,6 +355,13 @@ fn compute_affected_internal(
         .unwrap_or(CacheStatus::NoBaseCache);
     let base_reference = base.as_ref().and_then(|base| base.reference.clone());
     let changed_file_inputs = selected_changed_file_inputs(options);
+    // Changed paths are relative to the repository, which `root` may be a
+    // subdirectory of.
+    let repo_root = repository_root(&options.root).unwrap_or_else(|_| options.root.clone());
+    // Read before indexing: `cargo metadata` may rewrite a lockfile that does
+    // not match its manifests, and that rewrite must not be mistaken for the
+    // change under test.
+    let lockfile_snapshots = snapshot_lockfiles(&repo_root, &changed_file_inputs);
     let current = match build_or_update_index(
         &IndexOptions {
             root: options.root.clone(),
@@ -419,15 +435,25 @@ fn compute_affected_internal(
     };
     let litmus_config = LitmusConfig::load_optional(&options.root)?;
     let configured_inputs = litmus_config.matches(selected_files.iter().cloned())?;
+    let lockfile_selections = select_lockfile_packages(
+        options,
+        &repo_root,
+        current_metadata,
+        &lockfile_snapshots,
+        &configured_inputs,
+    );
     // An inert file cannot affect a build or test, so it must not reach
     // ferris-wheel either: upstream widens on files it cannot map, which would
     // run workspaces no change can reach. An all-inert change selects nothing
-    // and skips the dependency walk entirely.
+    // and skips the dependency walk entirely. Attributed lockfiles stay out for
+    // the same reason: ferris-wheel selects every crate in a lockfile's
+    // workspace.
     let ferris_files = selected_files
         .iter()
         .filter(|path| {
             inert_input_reason(path, current_metadata, &litmus_config, &configured_inputs).is_none()
         })
+        .filter(|path| !matches!(lockfile_selections.get(*path), Some(Ok(_))))
         .cloned()
         .collect::<Vec<_>>();
     let mut ferris = if ferris_files.is_empty() {
@@ -456,6 +482,7 @@ fn compute_affected_internal(
         &changed_file_inputs,
         &configured_inputs,
         &litmus_config,
+        &lockfile_selections,
     );
     let mapped_paths = input_explanations
         .iter()
@@ -464,6 +491,16 @@ fn compute_affected_internal(
         .collect::<BTreeSet<_>>();
     diff.unknown_files
         .retain(|path| !mapped_paths.contains(path.as_str()));
+    // An unattributed lockfile widens its workspace even when a package at the
+    // workspace root owns it.
+    for input in input_explanations
+        .iter()
+        .filter(|input| input.failed_wide && input.kind == InputKind::CargoLock)
+    {
+        if !diff.unknown_files.contains(&input.path) {
+            diff.unknown_files.push(input.path.clone());
+        }
+    }
     diff.inert_files = input_explanations
         .iter()
         .filter(|input| input.kind == InputKind::Inert)
@@ -542,9 +579,15 @@ fn compute_affected_internal(
     } else {
         REASON_BUILD_FROM_FERRIS_WITH_UNCERTAINTY
     };
-    let mut test_selection = if configured_inputs
-        .iter()
-        .all(|input| input.selection == RuleSelection::Ignore)
+    // A lockfile selects packages for what they resolve or embed, not for the
+    // paths that changed, so the narrowing below, which reasons from the
+    // owners of changed paths, would discard them. That holds whether or not
+    // the lockfile was attributed.
+    let lockfile_changed = !lockfile_selections.is_empty();
+    let mut test_selection = if !lockfile_changed
+        && configured_inputs
+            .iter()
+            .all(|input| input.selection == RuleSelection::Ignore)
     {
         let ferris = exclude_test_only_dependents(current_metadata, &ferris, &diff);
         select_test_crates(
@@ -677,6 +720,7 @@ fn explain_inputs(
     changed_files: &[ChangedFileInput],
     configured_inputs: &[ConfiguredInput],
     config: &LitmusConfig,
+    lockfile_selections: &LockfileSelections,
 ) -> Vec<InputExplanation> {
     let indexed_paths = metadata
         .files
@@ -767,48 +811,61 @@ fn explain_inputs(
                 continue;
             }
             let package = package_for_path(metadata, path);
-            if let Some(package) = package {
-                insert_package_closure(metadata, ferris, &package.id);
+            // A package that compiles the file's bytes, or may read it through
+            // an include litmus cannot resolve, is affected whatever the
+            // lockfile resolves to and whether or not the change is attributed.
+            let readers = packages_reading(metadata, path);
+            for reader in &readers {
+                insert_package_closure(metadata, ferris, &reader.id);
             }
-            explanations.push(input_explanation_for_packages(
-                metadata,
-                path,
-                kind,
-                reason,
-                package,
-                package.is_none(),
+            let (reason, attributed, failed_wide) = match lockfile_selections.get(path) {
+                Some(Ok(selection)) => {
+                    let packages_by_id = package_by_id(metadata);
+                    for (package_id, directly_affected) in &selection.packages {
+                        if let Some(package) = packages_by_id.get(package_id) {
+                            insert_affected_package(ferris, package, *directly_affected);
+                        }
+                    }
+                    (
+                        lockfile_reason(selection),
+                        selection.packages.as_slice(),
+                        false,
+                    )
+                }
+                // An unattributed lockfile governs every member of its
+                // workspace, not only a package whose root holds it.
+                Some(Err(uncertainty)) => (format!("{reason}; {uncertainty}"), &[][..], true),
+                None => (
+                    reason.to_string(),
+                    &[][..],
+                    package.is_none() || kind == InputKind::CargoLock,
+                ),
+            };
+            explanations.push(InputExplanation {
                 cargo_changes,
-            ));
+                failed_wide,
+                ..input_explanation_for_packages(metadata, path, kind, &reason, readers, attributed)
+            });
             continue;
         }
 
-        let source_dependencies = metadata
-            .source_dependencies
-            .iter()
-            .filter(|dependency| dependency.target_path == *path)
-            .collect::<Vec<_>>();
-        let indexed = indexed_paths.contains(path.as_str());
-        if indexed || !source_dependencies.is_empty() {
-            let mut packages = source_dependencies
-                .iter()
-                .filter_map(|dependency| package_for_path(metadata, &dependency.source_path))
-                .map(|package| (package.id.clone(), package))
-                .collect::<BTreeMap<_, _>>();
-            if let Some(package) = package_for_path(metadata, path) {
-                packages.insert(package.id.clone(), package);
-            }
-            for package in packages.values() {
+        let reaches = metadata
+            .compilation
+            .readers(path)
+            .map(|readers| readers.reaches.as_slice())
+            .unwrap_or_default();
+        if indexed_paths.contains(path.as_str()) || !reaches.is_empty() {
+            let failed_wide = packages_compiling(metadata, path).is_empty();
+            let packages = packages_reading(metadata, path);
+            for package in &packages {
                 insert_package_closure(metadata, ferris, &package.id);
             }
-            let (kind, reason) = if source_dependencies
-                .iter()
-                .any(|dependency| dependency.kind == SourceDependencyKind::PathModule)
-            {
+            let (kind, reason) = if reaches.contains(&Reach::PathModule) {
                 (
                     InputKind::PathModule,
                     "referenced by an indexed #[path] module",
                 )
-            } else if !source_dependencies.is_empty() {
+            } else if reaches.contains(&Reach::Include) || reaches.contains(&Reach::IncludedData) {
                 (
                     InputKind::IncludedSource,
                     "referenced by an indexed include macro",
@@ -816,23 +873,28 @@ fn explain_inputs(
             } else {
                 (
                     InputKind::RustSource,
-                    "indexed Rust source maps to its owning package and reverse dependents",
+                    "indexed Rust source maps to the packages that compile it and their reverse \
+                     dependents",
                 )
             };
-            let failed_wide = packages.is_empty();
-            explanations.push(input_explanation_for_packages(
-                metadata,
-                path,
-                kind,
-                reason,
-                packages.into_values(),
+            explanations.push(InputExplanation {
                 failed_wide,
-                Vec::new(),
-            ));
+                ..input_explanation_for_packages(metadata, path, kind, reason, packages, &[])
+            });
             continue;
         }
 
+        // A file no package owns still selects every package with an include
+        // litmus cannot resolve, which may read it.
+        let select_uncertain = |ferris: &mut FerrisAffectedReport| {
+            if !path.ends_with(".rs") {
+                for package in uncertain_packages(metadata) {
+                    insert_package_closure(metadata, ferris, &package.id);
+                }
+            }
+        };
         if looks_generated_input(path) {
+            select_uncertain(ferris);
             explanations.push(InputExplanation {
                 path: path.clone(),
                 kind: InputKind::Uncertain,
@@ -850,12 +912,32 @@ fn explain_inputs(
         }
 
         if let Some(reason) = inert_input_reason(path, metadata, config, configured_inputs) {
-            explanations.push(inert_explanation(path, &reason));
+            // The built-in inert list assumes no package reads the file, which
+            // a package with an include litmus cannot resolve breaks.
+            let readers = uncertain_packages(metadata).collect::<Vec<_>>();
+            if path.ends_with(".rs") || readers.is_empty() {
+                explanations.push(inert_explanation(path, &reason));
+                continue;
+            }
+            for package in &readers {
+                insert_package_closure(metadata, ferris, &package.id);
+            }
+            explanations.push(input_explanation_for_packages(
+                metadata,
+                path,
+                InputKind::Uncertain,
+                &format!("{reason}, but packages with includes litmus cannot resolve may read it"),
+                readers,
+                &[],
+            ));
             continue;
         }
 
-        if let Some(package) = package_for_path(metadata, path) {
-            insert_package_closure(metadata, ferris, &package.id);
+        if package_for_path(metadata, path).is_some() {
+            let packages = packages_reading(metadata, path);
+            for package in &packages {
+                insert_package_closure(metadata, ferris, &package.id);
+            }
             let (kind, reason) = if path.ends_with(".rs") {
                 (
                     InputKind::RustSource,
@@ -874,13 +956,13 @@ fn explain_inputs(
                 path,
                 kind,
                 reason,
-                std::iter::once(package),
-                false,
-                Vec::new(),
+                packages,
+                &[],
             ));
             continue;
         }
 
+        select_uncertain(ferris);
         explanations.push(InputExplanation {
             path: path.clone(),
             kind: InputKind::Uncertain,
@@ -971,10 +1053,64 @@ fn inert_input_reason(
 
 fn is_indexed_or_embedded_source(metadata: &IndexMetadata, path: &str) -> bool {
     metadata.files.iter().any(|file| file.path == path)
-        || metadata
-            .source_dependencies
-            .iter()
-            .any(|dependency| dependency.target_path == path)
+        || metadata.compilation.readers(path).is_some()
+        || is_included_by_index(metadata, path)
+}
+
+/// Whether an indexed source names `path` in a literal include.
+fn is_included_by_index(metadata: &IndexMetadata, path: &str) -> bool {
+    metadata.source_dependencies.iter().any(|dependency| {
+        dependency.origin == IncludeOrigin::File && dependency.target_path == path
+    })
+}
+
+/// Packages whose module tree reaches `path`, plus the package whose
+/// directory holds it.
+fn packages_compiling<'a>(metadata: &'a IndexMetadata, path: &str) -> Vec<&'a PackageNode> {
+    let mut ids = metadata
+        .compilation
+        .readers(path)
+        .map(|readers| {
+            readers
+                .package_ids
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_default();
+    if let Some(package) = package_for_path(metadata, path) {
+        ids.insert(package.id.as_str());
+    }
+    metadata
+        .packages
+        .iter()
+        .filter(|package| ids.contains(package.id.as_str()))
+        .collect()
+}
+
+/// [`packages_compiling`], plus, for a file that is not Rust source, every
+/// package with an include litmus cannot resolve, which may read it.
+fn packages_reading<'a>(metadata: &'a IndexMetadata, path: &str) -> Vec<&'a PackageNode> {
+    let mut packages = packages_compiling(metadata, path);
+    if !path.ends_with(".rs") {
+        for package in uncertain_packages(metadata) {
+            if !packages.iter().any(|known| known.id == package.id) {
+                packages.push(package);
+            }
+        }
+    }
+    packages
+}
+
+/// Packages with an include litmus cannot resolve, which may read any file.
+fn uncertain_packages(metadata: &IndexMetadata) -> impl Iterator<Item = &PackageNode> {
+    metadata.packages.iter().filter(|package| {
+        metadata
+            .compilation
+            .uncertain
+            .binary_search(&package.id)
+            .is_ok()
+    })
 }
 
 fn cargo_input_kind(path: &str) -> Option<(InputKind, &'static str)> {
@@ -1093,30 +1229,39 @@ fn manifest_change_kinds(
     kinds.into_iter().collect()
 }
 
+/// An explanation selecting `roots` and their reverse closures, plus each
+/// `attributed` package id without its closure, flagged when the input affects
+/// it directly. Dependency chains are traced from `roots` alone.
 fn input_explanation_for_packages<'a>(
     metadata: &IndexMetadata,
     path: &str,
     kind: InputKind,
     reason: &str,
-    direct_packages: impl IntoIterator<Item = &'a PackageNode>,
-    failed_wide: bool,
-    cargo_changes: Vec<CargoChangeKind>,
+    roots: impl IntoIterator<Item = &'a PackageNode>,
+    attributed: &[(String, bool)],
 ) -> InputExplanation {
-    let direct_ids = direct_packages
+    let root_ids = roots
         .into_iter()
         .map(|package| package.id.clone())
         .collect::<BTreeSet<_>>();
-    let selected_ids = direct_ids
+    let mut direct_ids = root_ids.clone();
+    let mut selected_ids = root_ids
         .iter()
         .flat_map(|id| reverse_package_closure(metadata, id))
         .collect::<BTreeSet<_>>();
+    for (package_id, directly_affected) in attributed {
+        selected_ids.insert(package_id.clone());
+        if *directly_affected {
+            direct_ids.insert(package_id.clone());
+        }
+    }
     let direct_packages = metadata
         .packages
         .iter()
         .filter(|package| direct_ids.contains(&package.id))
         .map(|package| package.name.clone())
         .collect();
-    let dependency_chains = reverse_dependency_chains(metadata, &direct_ids);
+    let dependency_chains = reverse_dependency_chains(metadata, &root_ids);
     let selected = metadata
         .packages
         .iter()
@@ -1132,14 +1277,14 @@ fn input_explanation_for_packages<'a>(
             .collect(),
         direct_packages,
         dependency_chains,
-        cargo_changes,
+        cargo_changes: Vec::new(),
         workspaces: selected
             .iter()
             .map(|package| package.workspace.clone())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect(),
-        failed_wide,
+        failed_wide: false,
     }
 }
 
@@ -1202,33 +1347,298 @@ fn insert_package_closure(
         else {
             continue;
         };
-        let directly_affected = package.id == direct_package_id;
-        let affected = AffectedCrate {
-            name: package.name.clone(),
-            workspace: package.workspace.clone(),
-            is_directly_affected: directly_affected,
-            is_standalone: false,
-        };
-        if let Some(existing) = ferris
-            .affected_crates
-            .iter_mut()
-            .find(|krate| krate.name == affected.name && krate.workspace == affected.workspace)
-        {
-            existing.is_directly_affected |= directly_affected;
-        } else {
-            ferris.affected_crates.push(affected);
-        }
-        if directly_affected && !ferris.directly_affected_crates.contains(&package.name) {
-            ferris.directly_affected_crates.push(package.name.clone());
-        }
-        insert_affected_workspace(
-            ferris,
-            AffectedWorkspace {
-                name: package.workspace.clone(),
-                path: package.workspace_path.clone(),
-            },
-        );
+        insert_affected_package(ferris, package, package.id == direct_package_id);
     }
+}
+
+fn insert_affected_package(
+    ferris: &mut FerrisAffectedReport,
+    package: &PackageNode,
+    directly_affected: bool,
+) {
+    let affected = AffectedCrate {
+        name: package.name.clone(),
+        workspace: package.workspace.clone(),
+        is_directly_affected: directly_affected,
+        is_standalone: false,
+    };
+    if let Some(existing) = ferris
+        .affected_crates
+        .iter_mut()
+        .find(|krate| krate.name == affected.name && krate.workspace == affected.workspace)
+    {
+        existing.is_directly_affected |= directly_affected;
+    } else {
+        ferris.affected_crates.push(affected);
+    }
+    if directly_affected && !ferris.directly_affected_crates.contains(&package.name) {
+        ferris.directly_affected_crates.push(package.name.clone());
+    }
+    insert_affected_workspace(
+        ferris,
+        AffectedWorkspace {
+            name: package.workspace.clone(),
+            path: package.workspace_path.clone(),
+        },
+    );
+}
+
+/// Changed lockfiles, by path, mapped to the workspace packages a comparison
+/// with the base revision attributes them to, or to the reason none could be
+/// made.
+type LockfileSelections = BTreeMap<String, std::result::Result<LockfileSelection, String>>;
+
+#[derive(Clone, Debug)]
+struct LockfileSelection {
+    /// Package ids in the lockfile's workspace whose locked dependency closure
+    /// contains a changed package, each flagged when its own locked entry
+    /// changed. The lockfile graph already closes this set over the
+    /// workspace's reverse dependencies.
+    packages: Vec<(String, bool)>,
+    changed_packages: BTreeSet<String>,
+}
+
+fn snapshot_lockfiles(
+    root: &Path,
+    changed_files: &[ChangedFileInput],
+) -> BTreeMap<String, Option<String>> {
+    changed_files
+        .iter()
+        .filter(|file| {
+            matches!(
+                cargo_input_kind(&file.path),
+                Some((InputKind::CargoLock, _))
+            )
+        })
+        .map(|file| {
+            (
+                file.path.clone(),
+                fs::read_to_string(root.join(&file.path)).ok(),
+            )
+        })
+        .collect()
+}
+
+fn select_lockfile_packages(
+    options: &AffectedOptions,
+    repo_root: &Path,
+    metadata: &IndexMetadata,
+    snapshots: &BTreeMap<String, Option<String>>,
+    configured_inputs: &[ConfiguredInput],
+) -> LockfileSelections {
+    snapshots
+        .iter()
+        .filter(|(path, _)| !configured_inputs.iter().any(|input| input.path == **path))
+        .map(|(path, head)| {
+            (
+                path.clone(),
+                select_lockfile(options, repo_root, metadata, path, head.as_deref()),
+            )
+        })
+        .collect()
+}
+
+/// A lockfile only governs builds of its own workspace: other workspaces
+/// compile the same path packages against their own lockfiles. So a
+/// lockfile change selects members of that workspace and nothing beyond it.
+fn select_lockfile(
+    options: &AffectedOptions,
+    repo_root: &Path,
+    metadata: &IndexMetadata,
+    path: &str,
+    head: Option<&str>,
+) -> std::result::Result<LockfileSelection, String> {
+    // `cargo_input_kind` matches any name ending in `Cargo.lock`.
+    let workspace_root = if path == "Cargo.lock" {
+        ""
+    } else {
+        path.strip_suffix("/Cargo.lock")
+            .ok_or("it is not named Cargo.lock")?
+    };
+    let workspace = indexed_workspaces(metadata)
+        .into_iter()
+        .find(|workspace| {
+            let workspace_path = repo_relative_workspace_path(&options.root, &workspace.path);
+            workspace_path == workspace_root || (workspace_root.is_empty() && workspace_path == ".")
+        })
+        .ok_or("it is not at the root of an indexed workspace")?;
+    // Sources are indexed only beneath the analysis root, so the packages
+    // that embed the lockfile are known only when the root takes in the whole
+    // workspace.
+    if !analysis_root_contains(&options.root, repo_root, workspace_root) {
+        return Err("the analysis root does not contain its whole workspace".to_string());
+    }
+    // The index assigns packages to workspaces by directory, so it does not
+    // place a member that lives elsewhere in this workspace.
+    let workspace_manifest = Path::new(workspace_root).join("Cargo.toml");
+    match fs::read_to_string(repo_root.join(workspace_manifest))
+        .ok()
+        .and_then(|manifest| workspace_lists_members_outside_its_directory(&manifest))
+    {
+        Some(false) => {}
+        Some(true) => {
+            return Err("its workspace has members outside the workspace directory".to_string());
+        }
+        None => return Err("its workspace manifest is not readable".to_string()),
+    }
+    // A source that embeds the lockfile but that no package is known to
+    // compile may be compiled by packages litmus cannot see.
+    if metadata.source_dependencies.iter().any(|dependency| {
+        dependency.origin == IncludeOrigin::File
+            && dependency.target_path == path
+            && packages_compiling(metadata, &dependency.source_path).is_empty()
+    }) {
+        return Err("a source file no known package compiles embeds it".to_string());
+    }
+    let head = head.ok_or("it is missing from the working tree")?;
+    if fs::read_to_string(repo_root.join(path)).ok().as_deref() != Some(head) {
+        return Err("it changed on disk while the index was built".to_string());
+    }
+    // Selected tests build the working tree, so its copy must be the one the
+    // measured change ends at: an uncommitted or unstaged rewrite cannot
+    // stand in for it.
+    let mut heads = vec![head.to_string()];
+    let base_revision = match &options.change_source {
+        Some(ChangeSource::Worktree) => "HEAD",
+        Some(ChangeSource::Staged) => {
+            if file_at(repo_root, None, path).as_deref() != Some(head) {
+                return Err("the working-tree copy differs from the staged copy".to_string());
+            }
+            "HEAD"
+        }
+        Some(
+            ChangeSource::Revisions {
+                base,
+                head: revision,
+            }
+            | ChangeSource::MergeBase {
+                base,
+                head: revision,
+                ..
+            },
+        ) => {
+            if file_at(repo_root, Some("HEAD"), path).as_deref() != Some(head) {
+                return Err("the working-tree copy differs from the checked-out HEAD".to_string());
+            }
+            // The checkout may differ from the named head (CI commonly tests
+            // a merge commit while naming the pull request's head), in which
+            // case the lockfile is attributed for both.
+            let requested = file_at(repo_root, Some(revision), path)
+                .ok_or("the head revision has no readable copy")?;
+            if requested != head {
+                heads.push(requested);
+            }
+            base
+        }
+        _ => return Err("no base revision was given to compare it with".to_string()),
+    };
+    let base = file_at(repo_root, Some(base_revision), path)
+        .ok_or("the base revision has no readable copy")?;
+    // A lockfile named as changed that is the same over the range was not
+    // changed by what the range measures, so the range cannot explain it.
+    if heads.iter().all(|head| *head == base) {
+        return Err("it does not differ from the base revision".to_string());
+    }
+    let mut change = LockfileChange::default();
+    for head in &heads {
+        change.merge(lockfile_change(&base, head).map_err(|uncertainty| uncertainty.to_string())?);
+    }
+    let packages = members_reached(&metadata.packages, &workspace.path, workspace_root, &change)?;
+    // Every locked package is in the closure of some workspace member, so a
+    // change that reaches none of them was not understood.
+    if packages.is_empty() && !change.changed_packages.is_empty() {
+        return Err("its changes reach no indexed member of its workspace".to_string());
+    }
+    Ok(LockfileSelection {
+        packages,
+        changed_packages: change.changed_packages,
+    })
+}
+
+/// The indexed packages of the workspace at `workspace_path` that a lockfile
+/// change reaches, each flagged when its own locked entry changed. Workspaces
+/// are told apart by path, because two can share a name. Fails when the
+/// change reaches a package beneath `workspace_root` that the index files
+/// under another workspace: a nested workspace can exclude such a package and
+/// leave it a member of the outer one, which the index's directory-based
+/// assignment cannot show.
+fn members_reached(
+    packages: &[PackageNode],
+    workspace_path: &str,
+    workspace_root: &str,
+    change: &LockfileChange,
+) -> std::result::Result<Vec<(String, bool)>, String> {
+    let mut members = Vec::new();
+    for package in packages
+        .iter()
+        .filter(|package| change.affected_path_packages.contains(&package.name))
+    {
+        if package.workspace_path == workspace_path {
+            let changed = change.changed_path_packages.contains(&package.name);
+            members.push((package.id.clone(), changed));
+        } else if path_is_in_workspace(&package.root_path, workspace_root) {
+            return Err(
+                "it reaches a package beneath its workspace directory that is indexed under \
+                 another workspace"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(members)
+}
+
+/// Whether the analysis root, a directory at or beneath the repository root,
+/// contains `directory`, given relative to the repository.
+fn analysis_root_contains(root: &Path, repo_root: &Path, directory: &str) -> bool {
+    let (Ok(root), Ok(repo_root)) = (root.canonicalize(), repo_root.canonicalize()) else {
+        return false;
+    };
+    root.strip_prefix(&repo_root)
+        .is_ok_and(|root| path_is_in_workspace(directory, &normalize_path(&root.to_string_lossy())))
+}
+
+/// Whether a workspace manifest lists a member that may lie outside the
+/// manifest's directory. Returns `None` when the manifest does not parse. A
+/// package can only join a workspace from outside its directory by being
+/// listed, so the member list is the whole answer. Any `..` counts, wherever
+/// it appears: after a glob it can no longer be resolved by reading the
+/// pattern.
+fn workspace_lists_members_outside_its_directory(manifest: &str) -> Option<bool> {
+    let manifest = toml::from_str::<toml::Table>(manifest).ok()?;
+    let Some(members) = manifest
+        .get("workspace")
+        .and_then(|workspace| workspace.get("members"))
+    else {
+        return Some(false);
+    };
+    let mut outside = false;
+    for member in members.as_array()? {
+        outside |= Path::new(member.as_str()?)
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir));
+    }
+    Some(outside)
+}
+
+fn lockfile_reason(selection: &LockfileSelection) -> String {
+    const LISTED_CHANGES: usize = 10;
+    let changed = &selection.changed_packages;
+    if changed.is_empty() {
+        return "lockfile changes leave every locked package as it was".to_string();
+    }
+    let mut listed = changed
+        .iter()
+        .take(LISTED_CHANGES)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if changed.len() > LISTED_CHANGES {
+        listed.push_str(&format!(", and {} more", changed.len() - LISTED_CHANGES));
+    }
+    format!(
+        "lockfile changes ({listed}) select the workspace packages whose locked dependency \
+         closure contains a changed package"
+    )
 }
 
 fn insert_affected_workspace(ferris: &mut FerrisAffectedReport, workspace: AffectedWorkspace) {
@@ -1570,18 +1980,21 @@ fn exclude_test_only_dependents(
         .filter(|file| !diff.unknown_files.contains(&file.path))
         .filter(|file| !diff.inert_files.contains(&file.path))
     {
+        if is_included_source(metadata, &file.path) {
+            // Included sources change what every package compiling them builds.
+            propagating_package_ids.extend(
+                packages_compiling(metadata, &file.path)
+                    .into_iter()
+                    .map(|package| package.id.clone()),
+            );
+            continue;
+        }
         let Some(package) = package_for_path(metadata, &file.path) else {
             continue;
         };
-        if propagating_package_ids.contains(&package.id) {
-            continue;
+        if !propagating_package_ids.contains(&package.id) {
+            test_only_package_ids.insert(package.id.clone());
         }
-        if is_included_source(metadata, &file.path) {
-            // Included sources change the library that dependents consume.
-            propagating_package_ids.insert(package.id.clone());
-            continue;
-        }
-        test_only_package_ids.insert(package.id.clone());
     }
     test_only_package_ids.retain(|package_id| !propagating_package_ids.contains(package_id));
     if test_only_package_ids.is_empty() {
@@ -1704,14 +2117,24 @@ fn manifest_edit_is_inert(contents: Option<&str>, ranges: &[ChangedLineRange]) -
     true
 }
 
-/// A changed file that other indexed sources include (`include!`, `#[path]`)
-/// changes the library those sources compile into, so narrowing based on the
-/// file's own target is unsafe.
+/// A changed file that is included (`include!`, `include_str!`,
+/// `include_bytes!`), mounted through `#[path]`, or compiled by a package other
+/// than the one whose directory holds it changes what those packages compile,
+/// so narrowing based on the file's own target is unsafe.
 fn is_included_source(metadata: &IndexMetadata, path: &str) -> bool {
-    metadata
-        .source_dependencies
-        .iter()
-        .any(|dependency| dependency.target_path == path)
+    let owner = package_for_path(metadata, path);
+    is_included_by_index(metadata, path)
+        || metadata.compilation.readers(path).is_some_and(|readers| {
+            readers.reaches.iter().any(|reach| {
+                matches!(
+                    reach,
+                    Reach::PathModule | Reach::Include | Reach::IncludedData
+                )
+            }) || readers
+                .package_ids
+                .iter()
+                .any(|id| owner.is_none_or(|owner| owner.id != *id))
+        })
 }
 
 fn any_included_source(metadata: &IndexMetadata, paths: &[&str]) -> bool {
@@ -1741,7 +2164,7 @@ fn select_test_crates_with_configured_inputs(
     diff: &DiffResult,
     workspace_uncertainty: &BTreeMap<String, Vec<String>>,
     changed_file_inputs: &[ChangedFileInput],
-    has_configured_inputs: bool,
+    keep_ferris_selection: bool,
 ) -> TestSelection {
     let known_changed_paths = diff
         .changed_files
@@ -1756,7 +2179,7 @@ fn select_test_crates_with_configured_inputs(
         .collect::<Vec<_>>();
     let changed_packages = known_changed_paths
         .iter()
-        .filter_map(|path| package_for_path(metadata, path))
+        .flat_map(|path| packages_reading(metadata, path))
         .map(|package| package.id.clone())
         .collect::<BTreeSet<_>>();
     let test_source_packages = known_changed_paths
@@ -1766,7 +2189,7 @@ fn select_test_crates_with_configured_inputs(
         .map(|package| package.id.clone())
         .collect::<BTreeSet<_>>();
     let changed_production_packages = changed_production_package_ids(metadata, diff);
-    if has_configured_inputs {
+    if keep_ferris_selection {
         return TestSelection::from_ferris(
             ferris,
             REASON_TEST_FERRIS_DAG,
@@ -1831,6 +2254,7 @@ fn select_test_crates_with_configured_inputs(
 
     if !changed_packages.is_empty()
         && !included_source_changes
+        && metadata.compilation.uncertain.is_empty()
         && known_changed_paths.iter().all(|path| {
             // Known Cargo inputs are not necessarily package-local inputs.
             is_package_metadata_or_build_file(metadata, path)
@@ -1850,12 +2274,9 @@ fn select_test_crates_with_configured_inputs(
 
     let selection_is_only_bin_entrypoints = !changed_packages.is_empty()
         && !included_source_changes
-        && known_changed_paths.iter().all(|path| {
-            metadata
-                .targets
-                .iter()
-                .any(|target| target.is_bin() && target.src_path == *path)
-        });
+        && known_changed_paths
+            .iter()
+            .all(|path| bin_entrypoint_package(metadata, path).is_some());
     if !selection_is_only_bin_entrypoints {
         // Do not infer that production behavior is package-local from item visibility
         // or an unchanged Rust signature. Private code can be reached through
@@ -2342,14 +2763,18 @@ fn changed_production_package_ids(metadata: &IndexMetadata, diff: &DiffResult) -
         .iter()
         .filter(|file| !diff.unknown_files.contains(&file.path))
         .filter(|file| !diff.inert_files.contains(&file.path))
-        .filter_map(|file| {
-            let package = package_for_path(metadata, &file.path)?;
-            if is_test_source_path(metadata, &file.path)
-                || bin_entrypoint_package(metadata, &file.path).as_deref() == Some(&package.id)
-            {
-                return None;
+        .flat_map(|file| {
+            let owner = package_for_path(metadata, &file.path);
+            if owner.is_some_and(|owner| {
+                is_test_source_path(metadata, &file.path)
+                    || bin_entrypoint_package(metadata, &file.path).as_deref() == Some(&owner.id)
+            }) {
+                return Vec::new();
             }
-            Some(package.id.clone())
+            packages_reading(metadata, &file.path)
+                .into_iter()
+                .map(|package| package.id.clone())
+                .collect()
         })
         .collect()
 }
@@ -2395,7 +2820,9 @@ fn module_test_commands(
         let Some(package) = package_for_path(metadata, &changed_file.path) else {
             return Vec::new();
         };
-        if !is_package_src_path(package, &changed_file.path) {
+        if !is_package_src_path(package, &changed_file.path)
+            || is_included_source(metadata, &changed_file.path)
+        {
             return Vec::new();
         }
         let Some(module_filters) =
@@ -2774,7 +3201,29 @@ fn package_selection_reasons(
         .collect()
 }
 
+/// Whether a target that `expected` rejects compiles `path`.
+fn compiled_by_target_other_than(
+    metadata: &IndexMetadata,
+    path: &str,
+    expected: impl Fn(&TargetNode) -> bool,
+) -> bool {
+    metadata.compilation.readers(path).is_some_and(|readers| {
+        readers.target_ids.iter().any(|target_id| {
+            metadata
+                .targets
+                .iter()
+                .find(|target| target.id == *target_id)
+                .is_some_and(|target| !expected(target))
+        })
+    })
+}
+
+/// The package whose binary target is rooted at `path`, unless a target other
+/// than a binary also compiles it.
 fn bin_entrypoint_package(metadata: &IndexMetadata, path: &str) -> Option<String> {
+    if compiled_by_target_other_than(metadata, path, TargetNode::is_bin) {
+        return None;
+    }
     metadata
         .targets
         .iter()
@@ -2782,7 +3231,10 @@ fn bin_entrypoint_package(metadata: &IndexMetadata, path: &str) -> Option<String
         .map(|target| target.package_id.clone())
 }
 
-fn package_for_path<'a>(metadata: &'a IndexMetadata, path: &str) -> Option<&'a PackageNode> {
+pub(crate) fn package_for_path<'a>(
+    metadata: &'a IndexMetadata,
+    path: &str,
+) -> Option<&'a PackageNode> {
     metadata
         .packages
         .iter()
@@ -2818,6 +3270,16 @@ fn is_package_src_path(package: &PackageNode, path: &str) -> bool {
 /// consume: integration tests, benches, and examples. Changes there cannot
 /// change a dependent's compiled artifact.
 fn is_test_source_path(metadata: &IndexMetadata, path: &str) -> bool {
+    // A file that a library, binary, or build script compiles is not test-only,
+    // wherever it lives.
+    if compiled_by_target_other_than(metadata, path, |target| {
+        target
+            .kind
+            .iter()
+            .all(|kind| matches!(kind.as_str(), "test" | "bench" | "example"))
+    }) {
+        return false;
+    }
     let package = package_for_path(metadata, path);
     let relative_path = package.and_then(|package| package_relative_path(package, path));
     let in_tests_directory = relative_path.is_some_and(|path| path.starts_with("tests/"));
@@ -3097,7 +3559,8 @@ mod tests {
     use super::*;
     use crate::indexer::file_id;
     use crate::model::{
-        Edge, INDEX_VERSION, ItemNode, PackageDependency, PackageNode, SpanRange, TargetNode,
+        Edge, INDEX_VERSION, ItemNode, ModuleDeclarationNode, PackageDependency, PackageNode,
+        SpanRange, TargetNode,
     };
     use crate::nextest::NextestRunner;
 
@@ -3138,6 +3601,7 @@ mod tests {
             module_declarations: Vec::new(),
             source_dependencies: Vec::new(),
             edges: Vec::<Edge>::new(),
+            compilation: Default::default(),
         }
     }
 
@@ -3224,7 +3688,18 @@ mod platform;
 "#,
         )
         .unwrap();
-        metadata.source_dependencies = parsed.source_dependencies;
+        let file_id = metadata.files[0].id.clone();
+        metadata.module_declarations = parsed
+            .module_declarations
+            .into_iter()
+            .map(|declaration| ModuleDeclarationNode {
+                file_id: file_id.clone(),
+                name: declaration.name,
+                scopes: declaration.scopes,
+                paths: declaration.paths,
+                unconditional_path: declaration.unconditional_path,
+            })
+            .collect();
 
         for path in [
             "api-bin/tests/unix.rs",
@@ -3233,6 +3708,7 @@ mod platform;
             "api-lib/src/platform/mod.rs",
         ] {
             push_file(&mut metadata, path);
+            metadata.compilation = crate::compilation::compilation_index(&metadata, Path::new("."));
             let mut ferris = FerrisAffectedReport::default();
             let explanations = explain_inputs(
                 Path::new("."),
@@ -3244,6 +3720,7 @@ mod platform;
                 }],
                 &[],
                 &LitmusConfig::default(),
+                &LockfileSelections::new(),
             );
 
             assert_eq!(explanations.len(), 1);
@@ -3409,6 +3886,77 @@ mod platform;
         AffectedWorkspace {
             name: name.to_string(),
             path: name.to_string(),
+        }
+    }
+
+    /// The index files a member outside the workspace directory under another
+    /// workspace, so such a member must be detected.
+    #[test]
+    fn workspace_member_outside_the_workspace_directory_is_detected() {
+        let detect = workspace_lists_members_outside_its_directory;
+        assert_eq!(
+            detect("[workspace]\nmembers = [\"api\", \"../foo\"]\n"),
+            Some(true)
+        );
+        // `**` can match nothing, which leaves `../outside`.
+        assert_eq!(
+            detect("[workspace]\nmembers = [\"**/../outside\"]\n"),
+            Some(true)
+        );
+        assert_eq!(
+            detect("[workspace]\nmembers = [\"api\", \"./crates/*\"]\n"),
+            Some(false)
+        );
+    }
+
+    /// A lockfile selects only members of its own workspace, told apart by
+    /// path because two workspaces can share a name, and fails when it reaches
+    /// a package beneath its directory that the index files under a nested
+    /// workspace.
+    #[test]
+    fn lockfile_selects_only_members_of_its_own_workspace() {
+        let packages = [
+            package_at("api", "east/services", "east/services/api"),
+            package_at("api", "west/services", "west/services/api"),
+            package_at(
+                "member",
+                "west/services/nested",
+                "west/services/nested/member",
+            ),
+            package_at("elsewhere", "other", "other/elsewhere"),
+        ];
+        let reached = |names: &[&str]| {
+            let change = LockfileChange {
+                affected_path_packages: names.iter().map(ToString::to_string).collect(),
+                ..LockfileChange::default()
+            };
+            members_reached(&packages, "west/services", "west/services", &change)
+        };
+
+        assert_eq!(
+            reached(&["api"]),
+            Ok(vec![("path+west/services/api".to_string(), false)])
+        );
+        // A path dependency in another workspace's directory is tested
+        // against that workspace's lockfile.
+        assert_eq!(
+            reached(&["api", "elsewhere"]),
+            Ok(vec![("path+west/services/api".to_string(), false)])
+        );
+        assert!(reached(&["api", "member"]).is_err());
+    }
+
+    /// A package whose workspace is named after the last directory of
+    /// `workspace_path`.
+    fn package_at(name: &str, workspace_path: &str, root_path: &str) -> PackageNode {
+        let workspace = workspace_path.rsplit('/').next().unwrap_or(workspace_path);
+        PackageNode {
+            id: format!("path+{root_path}"),
+            name: name.to_string(),
+            workspace: workspace.to_string(),
+            workspace_path: workspace_path.to_string(),
+            manifest_path: format!("{root_path}/Cargo.toml"),
+            root_path: root_path.to_string(),
         }
     }
 
@@ -4179,6 +4727,7 @@ mod platform;
                 changed_files: Vec::new(),
                 base_cache: None,
                 current_cache: None,
+                change_source: None,
             },
             &[AffectedWorkspace {
                 name: "nodes".to_string(),
