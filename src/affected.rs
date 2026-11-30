@@ -1415,22 +1415,25 @@ fn select_lockfile(
     {
         return Err("a source file outside every package embeds it".to_string());
     }
-    // A Rust source the index did not parse, such as one outside the analysis
-    // root, may embed the lockfile unseen.
+    // A Rust source that exists but that the index did not parse, such as one
+    // outside the analysis root, may embed the lockfile unseen.
     let indexed = metadata
         .files
         .iter()
         .map(|file| file.path.as_str())
         .collect::<BTreeSet<_>>();
+    let unparsed = |path: &str| !indexed.contains(path) && repo_root.join(path).is_file();
     if metadata.source_dependencies.iter().any(|dependency| {
         matches!(
             dependency.kind,
             SourceDependencyKind::Include | SourceDependencyKind::PathModule
-        ) && !indexed.contains(dependency.target_path.as_str())
-    }) {
-        return Err(
-            "an include or #[path] module names a source the index did not parse".to_string(),
-        );
+        ) && unparsed(&dependency.target_path)
+    }) || metadata
+        .targets
+        .iter()
+        .any(|target| unparsed(&target.src_path))
+    {
+        return Err("a package compiles a source the index did not parse".to_string());
     }
     let head = head.ok_or("it is missing from the working tree")?;
     if fs::read_to_string(repo_root.join(path)).ok().as_deref() != Some(head) {

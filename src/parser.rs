@@ -269,14 +269,25 @@ impl Collector<'_> {
         // ordinary module locations remain possible compilation inputs.
         if !unconditional_path {
             let module_name = item_mod.ident.to_string();
-            paths.extend(
-                [
-                    parent.join(format!("{module_name}.rs")),
-                    parent.join(module_name).join("mod.rs"),
-                ]
-                .iter()
-                .filter_map(|path| path_to_repo_string(path)),
-            );
+            // Outside `mod.rs`, children live in a directory named after the
+            // file, except in a crate root, which cannot be told apart here.
+            let mut directories = vec![parent.to_path_buf()];
+            if let Some(stem) = Path::new(self.repo_relative_path)
+                .file_stem()
+                .filter(|stem| *stem != "mod")
+            {
+                directories.push(parent.join(stem));
+            }
+            for directory in directories {
+                paths.extend(
+                    [
+                        directory.join(format!("{module_name}.rs")),
+                        directory.join(&module_name).join("mod.rs"),
+                    ]
+                    .iter()
+                    .filter_map(|path| path_to_repo_string(path)),
+                );
+            }
         }
         (paths, explicit_path)
     }
@@ -695,6 +706,8 @@ mod platform;
                 "src/platform/portable.rs",
                 "src/platform.rs",
                 "src/platform/mod.rs",
+                "src/lib/platform.rs",
+                "src/lib/platform/mod.rs",
             ]
         );
         assert_eq!(parsed.source_dependencies.len(), targets.len());
@@ -716,9 +729,14 @@ mod platform;
 
         assert_eq!(
             parsed.module_declarations[0].target_paths,
-            vec!["src/platform.rs", "src/platform/mod.rs"]
+            vec![
+                "src/platform.rs",
+                "src/platform/mod.rs",
+                "src/lib/platform.rs",
+                "src/lib/platform/mod.rs",
+            ]
         );
-        assert_eq!(parsed.source_dependencies.len(), 2);
+        assert_eq!(parsed.source_dependencies.len(), 4);
     }
 
     #[test]

@@ -91,8 +91,9 @@ Warm analysis reuses the loaded index without reconstructing its item graph when
 the supplied changes and repository fingerprints require no update. Adding or
 removing Rust sources refreshes Cargo metadata to discover automatic targets.
 
-Index format version 10 rebuilds older caches to include conditional module-path
-dependencies; existing base caches should be regenerated for structural comparisons.
+Index format version 11 rebuilds older caches to resolve `..` in Cargo target
+paths and to record child-module locations beside non-`mod.rs` files; existing
+base caches should be regenerated for structural comparisons.
 
 ## How inputs select tests
 
