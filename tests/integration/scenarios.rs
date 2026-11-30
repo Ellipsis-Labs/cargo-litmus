@@ -902,6 +902,89 @@ fn workspace_dependency_change_reaches_dependents_in_other_workspaces() {
     );
 }
 
+/// `[workspace.package]` is inherited wherever a member is built, so a change
+/// that cannot be attributed still reaches `sdk/state` through `core/math`.
+#[test]
+fn unattributed_workspace_manifest_reaches_dependents_in_other_workspaces() {
+    let manifest = |package: &str| {
+        format!(
+            "[workspace]\nmembers = [\"util\", \"math\", \"other\"]\nresolver = \
+             \"2\"\n{package}\n[workspace.dependencies]\nutil = {{ path = \"util\" }}\n"
+        )
+    };
+    let monorepo = Monorepo::new(vec![
+        ws("core")
+            .lockfile()
+            .file("Cargo.toml", &manifest(""))
+            .package(pkg("util"))
+            .package(pkg("math").manifest_extra("[dependencies]\nutil = { workspace = true }"))
+            .package(pkg("other")),
+        ws("sdk").package(pkg("state").dep_at("math", "../../core/math")),
+    ]);
+    check(
+        "unattributed_workspace_manifest_reaches_dependents_in_other_workspaces",
+        monorepo,
+        &[edit(
+            "core/Cargo.toml",
+            &manifest("\n[workspace.package]\nlicense = \"MIT\"\n"),
+        )],
+        &Expect::exact(&[
+            target("core/util"),
+            target("core/math"),
+            target("core/other"),
+            target("sdk/state"),
+        ])
+        .require_command(CommandExpectation::new("core", CommandMode::WorkspaceWide))
+        .forbid_global_fail_wide(),
+    );
+}
+
+/// A root package's dependents in other workspaces stay selected when its
+/// workspace manifest cannot be attributed, even beside a test-only edit that
+/// would otherwise narrow the selection.
+#[test]
+fn unattributed_root_package_manifest_keeps_its_dependents() {
+    let root = |extra: &str| {
+        format!(
+            "[package]\nname = \"rootpkg\"\nversion = \"0.1.0\"\nedition = \
+             \"2021\"\n\n[workspace]\nmembers = [\"member\"]\nresolver = \"2\"\n{extra}"
+        )
+    };
+    let monorepo = Monorepo::new(vec![
+        ws("w1")
+            .lockfile()
+            .file("Cargo.toml", &root(""))
+            .file("src/lib.rs", "pub fn rootpkg() -> u32 { 1 }\n")
+            .package(pkg("member")),
+        ws("w2").package(pkg("other")),
+        ws("w3").package(pkg("consumer").dep_at("rootpkg", "../../w1")),
+    ]);
+    check(
+        "unattributed_root_package_manifest_keeps_its_dependents",
+        monorepo,
+        &[
+            edit(
+                "w1/Cargo.toml",
+                &root(
+                    "\n[profile.dev]\nopt-level = 1\n\n[dependencies]\nmember = { path = \
+                     \"member\" }\n",
+                ),
+            ),
+            edit(
+                "w2/other/tests/smoke.rs",
+                "#[test]\nfn smoke() {\n    assert_eq!(1, 1);\n}\n",
+            ),
+        ],
+        &Expect::exact(&[
+            target("w1/member"),
+            target("w2/other"),
+            target("w3/consumer"),
+        ])
+        .require_command(CommandExpectation::new("w1", CommandMode::WorkspaceWide))
+        .forbid_global_fail_wide(),
+    );
+}
+
 /// A standalone package's manifest declares no workspace, so a metadata edit
 /// stays with the package as for any member.
 #[test]

@@ -367,6 +367,32 @@ mod tests {
     }
 
     #[test]
+    fn dependency_change_reaches_dependents_of_every_locked_version() {
+        let lockfile = lockfile(
+            4,
+            &[
+                path_package("app", &["serde_json"]),
+                path_package("cli", &["clap"]),
+                path_package("top", &["app"]),
+                registry_package("clap", "4.0.0", "c1", &[]),
+                registry_package("serde-json", "1.0.0", "s1", &[]),
+            ],
+        )
+        .replace("serde_json", "serde-json");
+        let change = dependency_change(&lockfile, &names(&["serde_json"])).expect("attributed");
+        assert_eq!(change.changed_packages, names(&["serde-json 1.0.0"]));
+        assert_eq!(change.affected_path_packages, names(&["app", "top"]));
+        assert!(change.changed_path_packages.is_empty());
+        let change = dependency_change(&lockfile, &names(&["app"])).expect("attributed");
+        assert_eq!(change.changed_path_packages, names(&["app"]));
+        assert_eq!(change.affected_path_packages, names(&["app", "top"]));
+        assert_eq!(
+            dependency_change(&lockfile, &names(&["unused"])).expect("attributed"),
+            LockfileChange::default()
+        );
+    }
+
+    #[test]
     fn version_bump_reaches_members_whose_entries_are_unchanged() {
         // Dependents name `serde` without a version, so their own entries are
         // identical on both sides; only the graph walk can find them.
