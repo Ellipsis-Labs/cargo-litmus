@@ -1054,13 +1054,11 @@ fn packages_reading<'a>(metadata: &'a IndexMetadata, path: &str) -> Vec<&'a Pack
     let mut packages = packages_compiling(metadata, path);
     if !path.ends_with(".rs") {
         for uncertain in &metadata.compilation.uncertain {
-            if !packages
-                .iter()
-                .any(|package| package.id == uncertain.package_id)
+            if !packages.iter().any(|package| package.id == *uncertain)
                 && let Some(package) = metadata
                     .packages
                     .iter()
-                    .find(|package| package.id == uncertain.package_id)
+                    .find(|package| package.id == *uncertain)
             {
                 packages.push(package);
             }

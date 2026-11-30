@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use crate::affected::package_for_path;
 use crate::model::{
     CompilationIndex, FileReaders, IncludeOrigin, IndexMetadata, ModuleDeclarationNode,
-    ModuleScope, Reach, SourceDependencyKind, SourceDependencyNode, UncertainPackage,
+    ModuleScope, Reach, SourceDependencyKind, SourceDependencyNode,
 };
 use crate::parser::{ModuleDeclaration, normalize_lexical_path, parse_compilation_facts};
 
@@ -43,13 +43,7 @@ pub fn compilation_index(metadata: &IndexMetadata, repo_root: &Path) -> Compilat
         };
         match ModuleFile::loaded(Path::new(&target.src_path)) {
             Some(root) => walker.walk(&owner, vec![(root, Reach::TargetRoot)]),
-            None => walker.uncertain(
-                &owner,
-                format!(
-                    "target root {} lies outside the repository",
-                    target.src_path
-                ),
-            ),
+            None => walker.uncertain(&owner),
         }
     }
     for file in &metadata.files {
@@ -145,7 +139,7 @@ struct Walker<'a> {
     /// Facts of sources read from disk, or `None` when unreadable or invalid.
     unindexed: HashMap<PathBuf, Option<Facts>>,
     readers: BTreeMap<String, Readers>,
-    uncertain: BTreeMap<String, BTreeSet<String>>,
+    uncertain: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -185,7 +179,7 @@ impl<'a> Walker<'a> {
             indexed,
             unindexed: HashMap::new(),
             readers: BTreeMap::new(),
-            uncertain: BTreeMap::new(),
+            uncertain: BTreeSet::new(),
         }
     }
 
@@ -213,18 +207,12 @@ impl<'a> Walker<'a> {
                         Path::new(owner.package_root).join(&include.target_path)
                     }
                     IncludeOrigin::Opaque => {
-                        self.uncertain(owner, format!("{path}: {}", include.target_path));
+                        self.uncertain(owner);
                         continue;
                     }
                 };
                 let Some(target) = ModuleFile::loaded(&target) else {
-                    self.uncertain(
-                        owner,
-                        format!(
-                            "{path}: {} lies outside the repository",
-                            include.target_path
-                        ),
-                    );
+                    self.uncertain(owner);
                     continue;
                 };
                 match include.kind {
@@ -255,10 +243,7 @@ impl<'a> Walker<'a> {
             .or_insert_with(|| read_facts(self.repo_root, path))
             .clone();
         if facts.is_none() {
-            self.uncertain(
-                owner,
-                format!("{} could not be read or parsed", path.display()),
-            );
+            self.uncertain(owner);
         }
         facts
     }
@@ -272,11 +257,8 @@ impl<'a> Walker<'a> {
         readers.reaches.insert(reach);
     }
 
-    fn uncertain(&mut self, owner: &Owner<'_>, reason: String) {
-        self.uncertain
-            .entry(owner.package_id.to_string())
-            .or_default()
-            .insert(reason);
+    fn uncertain(&mut self, owner: &Owner<'_>) {
+        self.uncertain.insert(owner.package_id.to_string());
     }
 
     fn finish(self) -> CompilationIndex {
@@ -291,14 +273,7 @@ impl<'a> Walker<'a> {
                     reaches: readers.reaches.into_iter().collect(),
                 })
                 .collect(),
-            uncertain: self
-                .uncertain
-                .into_iter()
-                .map(|(package_id, reasons)| UncertainPackage {
-                    package_id,
-                    reasons: reasons.into_iter().collect(),
-                })
-                .collect(),
+            uncertain: self.uncertain.into_iter().collect(),
         }
     }
 }
@@ -607,13 +582,6 @@ mod tests {
                 .readers("audit/src/data.json")
                 .is_some_and(|readers| readers.target_ids.is_empty())
         );
-        assert_eq!(
-            compilation
-                .uncertain
-                .iter()
-                .map(|uncertain| uncertain.package_id.as_str())
-                .collect::<Vec<_>>(),
-            ["audit", "helper"]
-        );
+        assert_eq!(compilation.uncertain, ["audit", "helper"]);
     }
 }

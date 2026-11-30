@@ -91,8 +91,8 @@ impl IndexMetadata {
 pub struct CompilationIndex {
     /// Sorted by path.
     pub readers: Vec<FileReaders>,
-    /// Packages that compile inputs litmus cannot identify, sorted by id.
-    pub uncertain: Vec<UncertainPackage>,
+    /// Ids of packages that compile inputs litmus cannot identify, sorted.
+    pub uncertain: Vec<String>,
 }
 
 impl CompilationIndex {
@@ -115,14 +115,6 @@ pub struct FileReaders {
     /// Targets whose module tree reaches the file.
     pub target_ids: Vec<String>,
     pub reaches: Vec<Reach>,
-}
-
-#[derive(
-    Archive, RkyvDeserialize, RkyvSerialize, Clone, Debug, Deserialize, PartialEq, Serialize,
-)]
-pub struct UncertainPackage {
-    pub package_id: String,
-    pub reasons: Vec<String>,
 }
 
 /// How a file is reached from the source that compiles it.
