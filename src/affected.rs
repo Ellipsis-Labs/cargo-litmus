@@ -138,6 +138,17 @@ pub struct AffectedReport {
     pub current_index: Option<IndexSummary>,
     pub cache_status: CacheStatus,
     pub base_index: Option<IndexReference>,
+    /// Packages with includes litmus cannot resolve. Any changed file that is
+    /// not Rust source also selects them, since they may read it.
+    #[serde(default)]
+    pub uncertain_packages: Vec<UncertainPackageReport>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UncertainPackageReport {
+    pub name: String,
+    pub workspace: String,
+    pub reasons: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -640,6 +651,7 @@ fn compute_affected_internal(
         },
         configured_inputs,
         input_explanations,
+        uncertain_packages: uncertain_package_reports(current_metadata),
     }))
 }
 
@@ -1108,9 +1120,27 @@ fn uncertain_packages(metadata: &IndexMetadata) -> impl Iterator<Item = &Package
         metadata
             .compilation
             .uncertain
-            .binary_search(&package.id)
+            .binary_search_by(|uncertain| uncertain.package_id.as_str().cmp(&package.id))
             .is_ok()
     })
+}
+
+/// Packages litmus cannot fully map, with why, for the report.
+fn uncertain_package_reports(metadata: &IndexMetadata) -> Vec<UncertainPackageReport> {
+    let packages = package_by_id(metadata);
+    metadata
+        .compilation
+        .uncertain
+        .iter()
+        .filter_map(|uncertain| {
+            let package = packages.get(&uncertain.package_id)?;
+            Some(UncertainPackageReport {
+                name: package.name.clone(),
+                workspace: package.workspace.clone(),
+                reasons: uncertain.reasons.clone(),
+            })
+        })
+        .collect()
 }
 
 fn cargo_input_kind(path: &str) -> Option<(InputKind, &'static str)> {
@@ -1783,6 +1813,7 @@ fn global_fail_wide_report(
         nextest_validation: NextestValidation::Skipped,
         configured_inputs: Vec::new(),
         input_explanations: Vec::new(),
+        uncertain_packages: Vec::new(),
     }))
 }
 
@@ -1819,6 +1850,7 @@ struct ReportFromFerris<'a> {
     nextest_validation: NextestValidation,
     configured_inputs: Vec<ConfiguredInput>,
     input_explanations: Vec<InputExplanation>,
+    uncertain_packages: Vec<UncertainPackageReport>,
 }
 
 fn report_from_ferris(input: ReportFromFerris<'_>) -> AffectedReport {
@@ -1835,6 +1867,7 @@ fn report_from_ferris(input: ReportFromFerris<'_>) -> AffectedReport {
         nextest_validation,
         configured_inputs,
         input_explanations,
+        uncertain_packages,
     } = input;
     let workspace_selections = workspace_selections(
         &ferris.affected_workspaces,
@@ -1869,6 +1902,7 @@ fn report_from_ferris(input: ReportFromFerris<'_>) -> AffectedReport {
         current_index,
         cache_status,
         base_index,
+        uncertain_packages,
     }
 }
 

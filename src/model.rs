@@ -91,8 +91,8 @@ impl IndexMetadata {
 pub struct CompilationIndex {
     /// Sorted by path.
     pub readers: Vec<FileReaders>,
-    /// Ids of packages that compile inputs litmus cannot identify, sorted.
-    pub uncertain: Vec<String>,
+    /// Packages that compile inputs litmus cannot identify, sorted by id.
+    pub uncertain: Vec<UncertainPackage>,
 }
 
 impl CompilationIndex {
@@ -102,6 +102,15 @@ impl CompilationIndex {
             .ok()
             .map(|index| &self.readers[index])
     }
+}
+
+#[derive(
+    Archive, RkyvDeserialize, RkyvSerialize, Clone, Debug, Deserialize, PartialEq, Serialize,
+)]
+pub struct UncertainPackage {
+    pub package_id: String,
+    /// The includes or sources that make the package's inputs unknown.
+    pub reasons: Vec<String>,
 }
 
 #[derive(

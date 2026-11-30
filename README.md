@@ -126,7 +126,7 @@ Built-in inert classes:
 
 Custom builds, proc macros, or tests may consume otherwise inert files. Map those paths with `[[rules]]` or `[[build-script-inputs]]`, or set `default-inert-paths = false` to make all unconfigured files conservative.
 
-Other data and configuration files (`*.toml`, `*.yaml`, `*.json`, `*.sql`, `*.snap`), scripts, and templates remain conservative. JSON output includes each path's classification in `input_explanations`.
+Other data and configuration files (`*.toml`, `*.yaml`, `*.json`, `*.sql`, `*.snap`), scripts, and templates remain conservative. JSON output includes each path's classification in `input_explanations`. `uncertain_packages` lists the packages with includes litmus cannot resolve, and why; every changed file that is not Rust source also selects them.
 
 ## Configuration (`.cargo-litmus.toml`)
 

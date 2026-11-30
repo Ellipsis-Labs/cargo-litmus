@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use crate::affected::{package_for_path, path_is_in_workspace};
 use crate::model::{
     CompilationIndex, FileReaders, IncludeOrigin, IndexMetadata, ModuleDeclarationNode,
-    ModuleScope, Reach, SourceDependencyKind, SourceDependencyNode,
+    ModuleScope, Reach, SourceDependencyKind, SourceDependencyNode, UncertainPackage,
 };
 use crate::parser::{ModuleDeclaration, normalize_lexical_path, parse_compilation_facts};
 
@@ -46,7 +46,13 @@ pub fn compilation_index(metadata: &IndexMetadata, repo_root: &Path) -> Compilat
         };
         match ModuleFile::loaded(Path::new(&target.src_path)) {
             Some(root) => walker.walk(&owner, vec![(root, Reach::TargetRoot)]),
-            None => walker.uncertain(&owner),
+            None => walker.uncertain(
+                &owner,
+                format!(
+                    "target root {} lies outside the repository",
+                    target.src_path
+                ),
+            ),
         }
     }
     for file in &metadata.files {
@@ -142,7 +148,7 @@ struct Walker<'a> {
     /// Facts of sources read from disk, or `None` when unreadable or invalid.
     unindexed: HashMap<String, Option<Facts>>,
     readers: BTreeMap<String, Readers>,
-    uncertain: BTreeSet<String>,
+    uncertain: BTreeMap<String, BTreeSet<String>>,
     /// Sources whose modules and includes were followed, by package id.
     walked: HashSet<(String, String)>,
 }
@@ -189,7 +195,7 @@ impl<'a> Walker<'a> {
             indexed,
             unindexed: HashMap::new(),
             readers: BTreeMap::new(),
-            uncertain: BTreeSet::new(),
+            uncertain: BTreeMap::new(),
             walked: HashSet::new(),
         }
     }
@@ -214,7 +220,13 @@ impl<'a> Walker<'a> {
                 let (children, escapes) = child_modules(&file, declaration);
                 pending.extend(children);
                 if escapes {
-                    self.uncertain(owner);
+                    self.uncertain(
+                        owner,
+                        format!(
+                            "{path}: module {} lies outside the repository",
+                            declaration.name
+                        ),
+                    );
                 }
             }
             for include in &facts.includes {
@@ -224,7 +236,7 @@ impl<'a> Walker<'a> {
                         Path::new(owner.package_root).join(&include.target_path)
                     }
                     IncludeOrigin::Opaque => {
-                        self.uncertain(owner);
+                        self.uncertain(owner, format!("{path}: {}", include.target_path));
                         continue;
                     }
                     IncludeOrigin::BeneathFile | IncludeOrigin::BeneathManifestDir => {
@@ -234,13 +246,25 @@ impl<'a> Walker<'a> {
                             Path::new(owner.package_root).join(&include.target_path)
                         };
                         if !self.confined_to_package(owner, &directory) {
-                            self.uncertain(owner);
+                            self.uncertain(
+                                owner,
+                                format!(
+                                    "{path}: an include beneath {} may reach outside the package",
+                                    directory.display()
+                                ),
+                            );
                         }
                         continue;
                     }
                 };
                 let Some(target) = ModuleFile::loaded(&target) else {
-                    self.uncertain(owner);
+                    self.uncertain(
+                        owner,
+                        format!(
+                            "{path}: {} lies outside the repository",
+                            include.target_path
+                        ),
+                    );
                     continue;
                 };
                 match include.kind {
@@ -270,7 +294,7 @@ impl<'a> Walker<'a> {
             .or_insert_with(|| read_facts(self.repo_root, path))
             .clone();
         if facts.is_none() {
-            self.uncertain(owner);
+            self.uncertain(owner, format!("{path} could not be read or parsed"));
         }
         facts
     }
@@ -299,8 +323,11 @@ impl<'a> Walker<'a> {
         readers.reaches.insert(reach);
     }
 
-    fn uncertain(&mut self, owner: &Owner<'_>) {
-        self.uncertain.insert(owner.package_id.to_string());
+    fn uncertain(&mut self, owner: &Owner<'_>, reason: String) {
+        self.uncertain
+            .entry(owner.package_id.to_string())
+            .or_default()
+            .insert(reason);
     }
 
     fn finish(self) -> CompilationIndex {
@@ -315,7 +342,14 @@ impl<'a> Walker<'a> {
                     reaches: readers.reaches.into_iter().collect(),
                 })
                 .collect(),
-            uncertain: self.uncertain.into_iter().collect(),
+            uncertain: self
+                .uncertain
+                .into_iter()
+                .map(|(package_id, reasons)| UncertainPackage {
+                    package_id,
+                    reasons: reasons.into_iter().collect(),
+                })
+                .collect(),
         }
     }
 }
@@ -582,6 +616,14 @@ mod tests {
         metadata
     }
 
+    fn uncertain_ids(compilation: &CompilationIndex) -> Vec<&str> {
+        compilation
+            .uncertain
+            .iter()
+            .map(|uncertain| uncertain.package_id.as_str())
+            .collect()
+    }
+
     fn package_ids<'a>(compilation: &'a CompilationIndex, path: &str) -> Vec<&'a str> {
         compilation
             .readers(path)
@@ -647,7 +689,7 @@ mod tests {
         // A source embedded as data is still walked as a source for its own
         // package.
         assert_eq!(package_ids(&compilation, "audit/src/plugin.txt"), ["audit"]);
-        assert_eq!(compilation.uncertain, ["audit", "helper"]);
+        assert_eq!(uncertain_ids(&compilation), ["audit", "helper"]);
     }
 
     #[test]
@@ -676,6 +718,6 @@ mod tests {
 
         // A change beneath `outer` may belong to `inner`, so it would not select
         // `outer`.
-        assert_eq!(compilation.uncertain, ["outer"]);
+        assert_eq!(uncertain_ids(&compilation), ["outer"]);
     }
 }
