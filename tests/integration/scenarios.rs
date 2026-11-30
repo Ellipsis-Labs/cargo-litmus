@@ -1367,6 +1367,29 @@ fn inert_file_selects_packages_with_unresolved_includes() {
     );
 }
 
+/// `svc/shared/orphan.rs` belongs to no package and no target compiles it,
+/// so its workspace widens.
+#[test]
+fn rust_source_no_package_compiles_widens_its_workspace() {
+    let monorepo = Monorepo::new(vec![
+        ws("svc")
+            .file("shared/orphan.rs", "pub fn orphan() {}\n")
+            .package(pkg("core"))
+            .package(pkg("cli")),
+    ]);
+    check(
+        "rust_source_no_package_compiles_widens_its_workspace",
+        monorepo,
+        &[edit(
+            "svc/shared/orphan.rs",
+            "pub fn orphan() -> u32 { 1 }\n",
+        )],
+        &Expect::exact(&[target("svc/core"), target("svc/cli")])
+            .require_command(CommandExpectation::new("svc", CommandMode::WorkspaceWide))
+            .forbid_global_fail_wide(),
+    );
+}
+
 #[test]
 fn documentation_change_does_not_widen_a_rust_change() {
     let monorepo = Monorepo::new(vec![

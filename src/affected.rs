@@ -491,6 +491,13 @@ fn compute_affected_internal(
         .collect::<BTreeSet<_>>();
     diff.unknown_files
         .retain(|path| !mapped_paths.contains(path.as_str()));
+    // An input that failed wide widens its workspace even when the index
+    // holds it, such as a source no package compiles.
+    for input in input_explanations.iter().filter(|input| input.failed_wide) {
+        if !diff.unknown_files.contains(&input.path) {
+            diff.unknown_files.push(input.path.clone());
+        }
+    }
     diff.inert_files = input_explanations
         .iter()
         .filter(|input| input.kind == InputKind::Inert)
@@ -822,12 +829,14 @@ fn explain_inputs(
                         false,
                     )
                 }
-                Some(Err(uncertainty)) => (
-                    format!("{reason}; {uncertainty}"),
+                // An unattributed lockfile governs every member of its
+                // workspace, not only a package whose root holds it.
+                Some(Err(uncertainty)) => (format!("{reason}; {uncertainty}"), &[][..], true),
+                None => (
+                    reason.to_string(),
                     &[][..],
-                    package.is_none(),
+                    package.is_none() || kind == InputKind::CargoLock,
                 ),
-                None => (reason.to_string(), &[][..], package.is_none()),
             };
             explanations.push(InputExplanation {
                 cargo_changes,

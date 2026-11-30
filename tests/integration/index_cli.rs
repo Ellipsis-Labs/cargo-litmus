@@ -3,7 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use cargo_litmus::affected::{
-    AffectedOptions, AffectedReport, InputKind, NextestValidation, compute_affected,
+    AffectedOptions, AffectedReport, InputKind, NextestCommandMode, NextestValidation,
+    compute_affected,
 };
 use cargo_litmus::changed_files::ChangedFileInput;
 use cargo_litmus::explain::ExplainReport;
@@ -1579,5 +1580,15 @@ fn workspace_lockfile_retains_dependent_tests_for_root_and_nested_packages() {
         index.write().unwrap();
         let report = root_path_affected(&repo, &runner, path);
         assert_root_path_selection(&report, &["root-library", "downstream"]);
+        // Without a base revision the lockfile is not attributed, so it widens
+        // the workspace its root package shares with every member.
+        assert!(
+            report
+                .nextest_commands
+                .iter()
+                .all(|command| command.mode == NextestCommandMode::WorkspaceWide),
+            "{:?}",
+            report.nextest_commands
+        );
     }
 }
