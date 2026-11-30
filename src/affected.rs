@@ -14,7 +14,7 @@ use crate::ferris::{AffectedCrate, AffectedWorkspace, FerrisAffectedReport, Ferr
 use crate::indexer::{IndexOptions, IndexSummary, build_or_update_index};
 use crate::lockfile::{LockfileChange, lockfile_change};
 use crate::model::{
-    FileNode, INDEX_VERSION, IndexMetadata, ItemKind, ItemNode, PackageNode, SourceDependencyKind,
+    FileNode, INDEX_VERSION, IncludeOrigin, IndexMetadata, ItemKind, ItemNode, PackageNode, Reach,
     SpanRange,
 };
 use crate::nextest::{CommandNextestRunner, NextestRunner};
@@ -801,16 +801,10 @@ fn explain_inputs(
                 continue;
             }
             let package = package_for_path(metadata, path);
-            // A package that embeds the lockfile compiles its bytes, whatever
-            // they resolve to and whether or not the change is attributed.
-            let readers = package
-                .into_iter()
-                .chain(
-                    sources_embedding(metadata, path)
-                        .into_iter()
-                        .flat_map(|source| packages_compiling(metadata, source)),
-                )
-                .collect::<Vec<_>>();
+            // A package that compiles the file's bytes, or may read it through
+            // an include litmus cannot resolve, is affected whatever the
+            // lockfile resolves to and whether or not the change is attributed.
+            let readers = packages_reading(metadata, path);
             for reader in &readers {
                 insert_package_closure(metadata, ferris, &reader.id);
             }
@@ -843,33 +837,23 @@ fn explain_inputs(
             continue;
         }
 
-        let source_dependencies = metadata
-            .source_dependencies
-            .iter()
-            .filter(|dependency| dependency.target_path == *path)
-            .collect::<Vec<_>>();
-        let indexed = indexed_paths.contains(path.as_str());
-        if indexed || !source_dependencies.is_empty() {
-            let mut packages = source_dependencies
-                .iter()
-                .filter_map(|dependency| package_for_path(metadata, &dependency.source_path))
-                .map(|package| (package.id.clone(), package))
-                .collect::<BTreeMap<_, _>>();
-            if let Some(package) = package_for_path(metadata, path) {
-                packages.insert(package.id.clone(), package);
-            }
-            for package in packages.values() {
+        let reaches = metadata
+            .compilation
+            .readers(path)
+            .map(|readers| readers.reaches.as_slice())
+            .unwrap_or_default();
+        if indexed_paths.contains(path.as_str()) || !reaches.is_empty() {
+            let failed_wide = packages_compiling(metadata, path).is_empty();
+            let packages = packages_reading(metadata, path);
+            for package in &packages {
                 insert_package_closure(metadata, ferris, &package.id);
             }
-            let (kind, reason) = if source_dependencies
-                .iter()
-                .any(|dependency| dependency.kind == SourceDependencyKind::PathModule)
-            {
+            let (kind, reason) = if reaches.contains(&Reach::PathModule) {
                 (
                     InputKind::PathModule,
                     "referenced by an indexed #[path] module",
                 )
-            } else if !source_dependencies.is_empty() {
+            } else if reaches.contains(&Reach::Include) || reaches.contains(&Reach::IncludedData) {
                 (
                     InputKind::IncludedSource,
                     "referenced by an indexed include macro",
@@ -877,20 +861,13 @@ fn explain_inputs(
             } else {
                 (
                     InputKind::RustSource,
-                    "indexed Rust source maps to its owning package and reverse dependents",
+                    "indexed Rust source maps to the packages that compile it and their reverse \
+                     dependents",
                 )
             };
-            let failed_wide = packages.is_empty();
             explanations.push(InputExplanation {
                 failed_wide,
-                ..input_explanation_for_packages(
-                    metadata,
-                    path,
-                    kind,
-                    reason,
-                    packages.into_values(),
-                    &[],
-                )
+                ..input_explanation_for_packages(metadata, path, kind, reason, packages, &[])
             });
             continue;
         }
@@ -917,8 +894,11 @@ fn explain_inputs(
             continue;
         }
 
-        if let Some(package) = package_for_path(metadata, path) {
-            insert_package_closure(metadata, ferris, &package.id);
+        if package_for_path(metadata, path).is_some() {
+            let packages = packages_reading(metadata, path);
+            for package in &packages {
+                insert_package_closure(metadata, ferris, &package.id);
+            }
             let (kind, reason) = if path.ends_with(".rs") {
                 (
                     InputKind::RustSource,
@@ -937,7 +917,7 @@ fn explain_inputs(
                 path,
                 kind,
                 reason,
-                std::iter::once(package),
+                packages,
                 &[],
             ));
             continue;
@@ -1033,10 +1013,60 @@ fn inert_input_reason(
 
 fn is_indexed_or_embedded_source(metadata: &IndexMetadata, path: &str) -> bool {
     metadata.files.iter().any(|file| file.path == path)
-        || metadata
-            .source_dependencies
-            .iter()
-            .any(|dependency| dependency.target_path == path)
+        || metadata.compilation.readers(path).is_some()
+        || is_included_by_index(metadata, path)
+}
+
+/// Whether an indexed source names `path` in a literal include.
+fn is_included_by_index(metadata: &IndexMetadata, path: &str) -> bool {
+    metadata.source_dependencies.iter().any(|dependency| {
+        dependency.origin == IncludeOrigin::File && dependency.target_path == path
+    })
+}
+
+/// Packages whose module tree reaches `path`, plus the package whose
+/// directory holds it.
+fn packages_compiling<'a>(metadata: &'a IndexMetadata, path: &str) -> Vec<&'a PackageNode> {
+    let mut ids = metadata
+        .compilation
+        .readers(path)
+        .map(|readers| {
+            readers
+                .package_ids
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_default();
+    if let Some(package) = package_for_path(metadata, path) {
+        ids.insert(package.id.as_str());
+    }
+    metadata
+        .packages
+        .iter()
+        .filter(|package| ids.contains(package.id.as_str()))
+        .collect()
+}
+
+/// [`packages_compiling`], plus, for a file that is not Rust source, every
+/// package with an include litmus cannot resolve, which may read it.
+fn packages_reading<'a>(metadata: &'a IndexMetadata, path: &str) -> Vec<&'a PackageNode> {
+    let mut packages = packages_compiling(metadata, path);
+    if !path.ends_with(".rs") {
+        for uncertain in &metadata.compilation.uncertain {
+            if !packages
+                .iter()
+                .any(|package| package.id == uncertain.package_id)
+                && let Some(package) = metadata
+                    .packages
+                    .iter()
+                    .find(|package| package.id == uncertain.package_id)
+            {
+                packages.push(package);
+            }
+        }
+    }
+    packages
 }
 
 fn cargo_input_kind(path: &str) -> Option<(InputKind, &'static str)> {
@@ -1407,38 +1437,14 @@ fn select_lockfile(
         }
         None => return Err("its workspace manifest is not readable".to_string()),
     }
-    // A source that embeds the lockfile but belongs to no package may be
-    // compiled by packages the index does not tie it to.
-    if sources_embedding(metadata, path)
-        .into_iter()
-        .any(|source| package_for_path(metadata, source).is_none())
-    {
-        return Err("a source file outside every package embeds it".to_string());
-    }
-    // A Rust source that exists but that the index did not parse, such as one
-    // outside the analysis root, may embed the lockfile unseen.
-    let indexed = metadata
-        .files
-        .iter()
-        .map(|file| file.path.as_str())
-        .collect::<BTreeSet<_>>();
-    let unparsed = |path: &str| !indexed.contains(path) && repo_root.join(path).is_file();
+    // A source that embeds the lockfile but that no package is known to
+    // compile may be compiled by packages litmus cannot see.
     if metadata.source_dependencies.iter().any(|dependency| {
-        matches!(
-            dependency.kind,
-            SourceDependencyKind::Include | SourceDependencyKind::PathModule
-        ) && unparsed(&dependency.target_path)
-    }) || metadata
-        .targets
-        .iter()
-        .any(|target| unparsed(&target.src_path))
-        || metadata
-            .module_declarations
-            .iter()
-            .flat_map(|declaration| &declaration.target_paths)
-            .any(|path| unparsed(path))
-    {
-        return Err("a package compiles a source the index did not parse".to_string());
+        dependency.origin == IncludeOrigin::File
+            && dependency.target_path == path
+            && packages_compiling(metadata, &dependency.source_path).is_empty()
+    }) {
+        return Err("a source file no known package compiles embeds it".to_string());
     }
     let head = head.ok_or("it is missing from the working tree")?;
     if fs::read_to_string(repo_root.join(path)).ok().as_deref() != Some(head) {
@@ -1535,59 +1541,6 @@ fn members_reached(
         }
     }
     Ok(members)
-}
-
-/// Sources that embed `path`: those that include it, and in turn those that
-/// include such a source or mount it as a module, with or without `#[path]`.
-/// One source file can be compiled into several packages this way.
-fn sources_embedding<'a>(metadata: &'a IndexMetadata, path: &'a str) -> BTreeSet<&'a str> {
-    let file_paths = metadata
-        .files
-        .iter()
-        .map(|file| (file.id.as_str(), file.path.as_str()))
-        .collect::<BTreeMap<_, _>>();
-    let mut sources = BTreeSet::new();
-    let mut pending = vec![path];
-    while let Some(target) = pending.pop() {
-        let includers = metadata
-            .source_dependencies
-            .iter()
-            .filter(|dependency| dependency.target_path == target)
-            .map(|dependency| dependency.source_path.as_str());
-        let declarers = metadata
-            .module_declarations
-            .iter()
-            .filter(|declaration| declaration.target_paths.iter().any(|path| path == target))
-            .filter_map(|declaration| file_paths.get(declaration.file_id.as_str()).copied());
-        for source in includers.chain(declarers) {
-            if sources.insert(source) {
-                pending.push(source);
-            }
-        }
-    }
-    sources
-}
-
-/// Packages that compile `source`: the one whose root contains it, and any
-/// with a target rooted at it, which a custom target path can place outside
-/// the package's own directory.
-fn packages_compiling<'a>(metadata: &'a IndexMetadata, source: &str) -> Vec<&'a PackageNode> {
-    let mut packages = package_for_path(metadata, source)
-        .into_iter()
-        .collect::<Vec<_>>();
-    for target in metadata
-        .targets
-        .iter()
-        .filter(|target| target.src_path == source)
-    {
-        packages.extend(
-            metadata
-                .packages
-                .iter()
-                .find(|package| package.id == target.package_id),
-        );
-    }
-    packages
 }
 
 /// Whether the analysis root, a directory at or beneath the repository root,
@@ -2117,14 +2070,24 @@ fn manifest_edit_is_inert(contents: Option<&str>, ranges: &[ChangedLineRange]) -
     true
 }
 
-/// A changed file that other indexed sources include (`include!`, `#[path]`)
-/// changes the library those sources compile into, so narrowing based on the
-/// file's own target is unsafe.
+/// A changed file that is included (`include!`, `include_str!`,
+/// `include_bytes!`), mounted through `#[path]`, or compiled by a package other
+/// than the one whose directory holds it changes what those packages compile,
+/// so narrowing based on the file's own target is unsafe.
 fn is_included_source(metadata: &IndexMetadata, path: &str) -> bool {
-    metadata
-        .source_dependencies
-        .iter()
-        .any(|dependency| dependency.target_path == path)
+    let owner = package_for_path(metadata, path);
+    is_included_by_index(metadata, path)
+        || metadata.compilation.readers(path).is_some_and(|readers| {
+            readers.reaches.iter().any(|reach| {
+                matches!(
+                    reach,
+                    Reach::PathModule | Reach::Include | Reach::IncludedData
+                )
+            }) || readers
+                .package_ids
+                .iter()
+                .any(|id| owner.is_none_or(|owner| owner.id != *id))
+        })
 }
 
 fn any_included_source(metadata: &IndexMetadata, paths: &[&str]) -> bool {
@@ -2169,7 +2132,7 @@ fn select_test_crates_with_configured_inputs(
         .collect::<Vec<_>>();
     let changed_packages = known_changed_paths
         .iter()
-        .filter_map(|path| package_for_path(metadata, path))
+        .flat_map(|path| packages_compiling(metadata, path))
         .map(|package| package.id.clone())
         .collect::<BTreeSet<_>>();
     let test_source_packages = known_changed_paths
@@ -2244,6 +2207,7 @@ fn select_test_crates_with_configured_inputs(
 
     if !changed_packages.is_empty()
         && !included_source_changes
+        && metadata.compilation.uncertain.is_empty()
         && known_changed_paths.iter().all(|path| {
             // Known Cargo inputs are not necessarily package-local inputs.
             is_package_metadata_or_build_file(metadata, path)
@@ -2755,14 +2719,18 @@ fn changed_production_package_ids(metadata: &IndexMetadata, diff: &DiffResult) -
         .iter()
         .filter(|file| !diff.unknown_files.contains(&file.path))
         .filter(|file| !diff.inert_files.contains(&file.path))
-        .filter_map(|file| {
-            let package = package_for_path(metadata, &file.path)?;
-            if is_test_source_path(metadata, &file.path)
-                || bin_entrypoint_package(metadata, &file.path).as_deref() == Some(&package.id)
-            {
-                return None;
+        .flat_map(|file| {
+            let owner = package_for_path(metadata, &file.path);
+            if owner.is_some_and(|owner| {
+                is_test_source_path(metadata, &file.path)
+                    || bin_entrypoint_package(metadata, &file.path).as_deref() == Some(&owner.id)
+            }) {
+                return Vec::new();
             }
-            Some(package.id.clone())
+            packages_compiling(metadata, &file.path)
+                .into_iter()
+                .map(|package| package.id.clone())
+                .collect()
         })
         .collect()
 }
@@ -2808,7 +2776,9 @@ fn module_test_commands(
         let Some(package) = package_for_path(metadata, &changed_file.path) else {
             return Vec::new();
         };
-        if !is_package_src_path(package, &changed_file.path) {
+        if !is_package_src_path(package, &changed_file.path)
+            || is_included_source(metadata, &changed_file.path)
+        {
             return Vec::new();
         }
         let Some(module_filters) =
@@ -3195,7 +3165,10 @@ fn bin_entrypoint_package(metadata: &IndexMetadata, path: &str) -> Option<String
         .map(|target| target.package_id.clone())
 }
 
-fn package_for_path<'a>(metadata: &'a IndexMetadata, path: &str) -> Option<&'a PackageNode> {
+pub(crate) fn package_for_path<'a>(
+    metadata: &'a IndexMetadata,
+    path: &str,
+) -> Option<&'a PackageNode> {
     metadata
         .packages
         .iter()
@@ -3231,6 +3204,24 @@ fn is_package_src_path(package: &PackageNode, path: &str) -> bool {
 /// consume: integration tests, benches, and examples. Changes there cannot
 /// change a dependent's compiled artifact.
 fn is_test_source_path(metadata: &IndexMetadata, path: &str) -> bool {
+    // A file that a library, binary, or build script compiles is not test-only,
+    // wherever it lives.
+    if metadata.compilation.readers(path).is_some_and(|readers| {
+        readers.target_ids.iter().any(|target_id| {
+            metadata
+                .targets
+                .iter()
+                .find(|target| target.id == *target_id)
+                .is_some_and(|target| {
+                    !target
+                        .kind
+                        .iter()
+                        .all(|kind| matches!(kind.as_str(), "test" | "bench" | "example"))
+                })
+        })
+    }) {
+        return false;
+    }
     let package = package_for_path(metadata, path);
     let relative_path = package.and_then(|package| package_relative_path(package, path));
     let in_tests_directory = relative_path.is_some_and(|path| path.starts_with("tests/"));
@@ -3510,7 +3501,8 @@ mod tests {
     use super::*;
     use crate::indexer::file_id;
     use crate::model::{
-        Edge, INDEX_VERSION, ItemNode, PackageDependency, PackageNode, SpanRange, TargetNode,
+        Edge, INDEX_VERSION, ItemNode, ModuleDeclarationNode, PackageDependency, PackageNode,
+        SpanRange, TargetNode,
     };
     use crate::nextest::NextestRunner;
 
@@ -3551,6 +3543,7 @@ mod tests {
             module_declarations: Vec::new(),
             source_dependencies: Vec::new(),
             edges: Vec::<Edge>::new(),
+            compilation: Default::default(),
         }
     }
 
@@ -3637,7 +3630,18 @@ mod platform;
 "#,
         )
         .unwrap();
-        metadata.source_dependencies = parsed.source_dependencies;
+        let file_id = metadata.files[0].id.clone();
+        metadata.module_declarations = parsed
+            .module_declarations
+            .into_iter()
+            .map(|declaration| ModuleDeclarationNode {
+                file_id: file_id.clone(),
+                name: declaration.name,
+                scopes: declaration.scopes,
+                paths: declaration.paths,
+                unconditional_path: declaration.unconditional_path,
+            })
+            .collect();
 
         for path in [
             "api-bin/tests/unix.rs",
@@ -3646,6 +3650,7 @@ mod platform;
             "api-lib/src/platform/mod.rs",
         ] {
             push_file(&mut metadata, path);
+            metadata.compilation = crate::compilation::compilation_index(&metadata, Path::new("."));
             let mut ferris = FerrisAffectedReport::default();
             let explanations = explain_inputs(
                 Path::new("."),

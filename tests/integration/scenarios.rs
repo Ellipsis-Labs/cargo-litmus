@@ -598,10 +598,10 @@ fn lockfile_change_at_a_head_the_checkout_lacks_is_attributed() {
     );
 }
 
-/// `svc/shared/embed.rs` embeds the lockfile and belongs to no package, so
-/// the index cannot tie it to `audit`, which includes it.
+/// `svc/shared/embed.rs` embeds the lockfile and belongs to no package;
+/// `audit` includes it, so `audit` compiles the lockfile's bytes.
 #[test]
-fn lockfile_embedded_by_a_source_outside_every_package_widens_its_workspace() {
+fn lockfile_embedded_by_a_source_outside_every_package_selects_its_compiler() {
     let monorepo = Monorepo::new(vec![
         ws("svc")
             .lockfile()
@@ -615,12 +615,10 @@ fn lockfile_embedded_by_a_source_outside_every_package_widens_its_workspace() {
     ]);
     let lockfile = rewind_locked_dependency(&monorepo, "svc", "cli", "core");
     check(
-        "lockfile_embedded_by_a_source_outside_every_package_widens_its_workspace",
+        "lockfile_embedded_by_a_source_outside_every_package_selects_its_compiler",
         monorepo,
         &[edit("svc/Cargo.lock", &lockfile)],
-        &Expect::exact(&[target("svc/core"), target("svc/cli"), target("svc/audit")])
-            .require_command(CommandExpectation::new("svc", CommandMode::WorkspaceWide))
-            .forbid_global_fail_wide(),
+        &Expect::exact(&[target("svc/cli"), target("svc/audit")]).forbid_global_fail_wide(),
     );
 }
 
@@ -744,9 +742,9 @@ fn lockfile_change_selects_a_package_that_mounts_a_module_tree_embedding_it() {
 }
 
 /// `audit` includes `shared/embed.rs`, which lies outside `--root` and so is
-/// not indexed; it may embed the lockfile, so the lockfile is not attributed.
+/// read from disk to find that it embeds the lockfile.
 #[test]
-fn lockfile_with_an_include_outside_the_root_widens_its_workspace() {
+fn lockfile_embedded_through_an_include_outside_the_root_selects_its_compiler() {
     let monorepo = Monorepo::new(vec![
         ws("svc")
             .lockfile()
@@ -763,21 +761,19 @@ fn lockfile_with_an_include_outside_the_root_widens_its_workspace() {
     monorepo.write("svc/Cargo.lock", &lockfile);
     let head = monorepo.commit("head");
     check_selection(
-        "lockfile_with_an_include_outside_the_root_widens_its_workspace",
+        "lockfile_embedded_through_an_include_outside_the_root_selects_its_compiler",
         &monorepo,
         "svc",
         &["--base", &base, "--head", &head],
         &["svc/Cargo.lock"],
-        &Expect::exact(&[target("svc/core"), target("svc/cli"), target("svc/audit")])
-            .require_command(CommandExpectation::new("svc", CommandMode::WorkspaceWide))
-            .forbid_global_fail_wide(),
+        &Expect::exact(&[target("svc/cli"), target("svc/audit")]).forbid_global_fail_wide(),
     );
 }
 
-/// `audit`'s library target lies outside `--root`, so the index cannot tell
-/// whether it embeds the lockfile.
+/// `audit`'s library target lies outside `--root`, so its source is read from
+/// disk to find that it embeds the lockfile.
 #[test]
-fn lockfile_with_a_target_outside_the_root_widens_its_workspace() {
+fn lockfile_embedded_by_a_target_outside_the_root_selects_its_compiler() {
     let monorepo = Monorepo::new(vec![
         ws("svc")
             .lockfile()
@@ -794,14 +790,56 @@ fn lockfile_with_a_target_outside_the_root_widens_its_workspace() {
     monorepo.write("svc/Cargo.lock", &lockfile);
     let head = monorepo.commit("head");
     check_selection(
-        "lockfile_with_a_target_outside_the_root_widens_its_workspace",
+        "lockfile_embedded_by_a_target_outside_the_root_selects_its_compiler",
         &monorepo,
         "svc",
         &["--base", &base, "--head", &head],
         &["svc/Cargo.lock"],
-        &Expect::exact(&[target("svc/core"), target("svc/cli"), target("svc/audit")])
-            .require_command(CommandExpectation::new("svc", CommandMode::WorkspaceWide))
-            .forbid_global_fail_wide(),
+        &Expect::exact(&[target("svc/cli"), target("svc/audit")]).forbid_global_fail_wide(),
+    );
+}
+
+/// Under a `--root` that holds one of several workspaces, the other
+/// workspaces' sources are read from disk, so attribution still holds.
+#[test]
+fn lockfile_is_attributed_from_a_root_beside_other_workspaces() {
+    let monorepo = Monorepo::new(vec![
+        ws("svc")
+            .lockfile()
+            .package(pkg("core"))
+            .package(pkg("cli").dep("core")),
+        ws("other").package(pkg("tool")),
+    ]);
+    let lockfile = rewind_locked_dependency(&monorepo, "svc", "cli", "core");
+    let base = monorepo.commit("base");
+    monorepo.write("svc/Cargo.lock", &lockfile);
+    let head = monorepo.commit("head");
+    check_selection(
+        "lockfile_is_attributed_from_a_root_beside_other_workspaces",
+        &monorepo,
+        "svc",
+        &["--base", &base, "--head", &head],
+        &["svc/Cargo.lock"],
+        &Expect::exact(&[target("svc/cli")]).forbid_global_fail_wide(),
+    );
+}
+
+/// `audit`'s library target is rooted at `helper`'s source, so editing that
+/// source changes both libraries.
+#[test]
+fn source_shared_through_a_custom_target_root_selects_every_compiler() {
+    let monorepo =
+        Monorepo::new(vec![ws("svc").package(pkg("helper")).package(
+            pkg("audit").manifest_extra("[lib]\npath = \"../helper/src/lib.rs\""),
+        )]);
+    check(
+        "source_shared_through_a_custom_target_root_selects_every_compiler",
+        monorepo,
+        &[edit(
+            "svc/helper/src/lib.rs",
+            "pub fn helper() -> u32 { 2 }\n",
+        )],
+        &Expect::exact(&[target("svc/helper"), target("svc/audit")]).forbid_global_fail_wide(),
     );
 }
 

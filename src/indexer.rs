@@ -8,11 +8,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::cargo_graph::{build_cargo_graph, cached_cargo_graph, cargo_graph_input_hash};
 use crate::changed_files::ChangedFileInput;
+use crate::compilation::compilation_index;
 use crate::discovery::discover_rust_files;
 use crate::error::{LitmusError, Result};
 use crate::model::{
-    Edge, EdgeKind, FileNode, INDEX_VERSION, IndexMetadata, ModuleDeclarationNode,
-    SourceDependencyNode,
+    CompilationIndex, Edge, EdgeKind, FileNode, INDEX_VERSION, IndexMetadata,
+    ModuleDeclarationNode, SourceDependencyNode,
 };
 use crate::parser::parse_rust_file;
 use crate::storage::{load_index, save_index};
@@ -87,8 +88,7 @@ pub fn build_index(options: &IndexOptions) -> Result<(IndexMetadata, IndexSummar
 
     let mut cargo_graph = build_cargo_graph(&discovery.repo_root)?;
     cargo_graph.metadata_hash = cargo_graph_input_hash(&discovery.repo_root)?;
-    let mut metadata = metadata_from_parts(&discovery.repo_root, parsed_files, cargo_graph)?;
-    rebuild_module_edges(&mut metadata);
+    let metadata = metadata_from_parts(&discovery.repo_root, parsed_files, cargo_graph)?;
     let metadata = metadata.sorted();
     let cache_bytes = save_index(&cache_path, &metadata)?;
 
@@ -251,8 +251,7 @@ pub fn build_or_update_index(
         graph.metadata_hash = cargo_graph_input_hash(&discovery.repo_root)?;
         graph
     };
-    let mut metadata = metadata_from_parts(&discovery.repo_root, parsed_files, cargo_graph)?;
-    rebuild_module_edges(&mut metadata);
+    let metadata = metadata_from_parts(&discovery.repo_root, parsed_files, cargo_graph)?;
     let metadata = metadata.sorted();
 
     let cache_bytes = save_index(&cache_path, &metadata)?;
@@ -417,8 +416,10 @@ fn parse_source_file(source_file: &crate::discovery::SourceFile) -> Result<Parse
         .into_iter()
         .map(|declaration| ModuleDeclarationNode {
             file_id: file.id.clone(),
-            from_item_id: declaration.from_item_id,
-            target_paths: declaration.target_paths,
+            name: declaration.name,
+            scopes: declaration.scopes,
+            paths: declaration.paths,
+            unconditional_path: declaration.unconditional_path,
         })
         .collect();
 
@@ -456,7 +457,7 @@ fn metadata_from_parts(
         source_dependencies.extend(parsed.source_dependencies);
     }
 
-    Ok(IndexMetadata {
+    let mut metadata = IndexMetadata {
         version: INDEX_VERSION,
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         repo_root_hint: repo_root.display().to_string(),
@@ -473,31 +474,10 @@ fn metadata_from_parts(
         module_declarations,
         source_dependencies,
         edges,
-    })
-}
-
-fn rebuild_module_edges(metadata: &mut IndexMetadata) {
-    let file_ids_by_path: HashMap<_, _> = metadata
-        .files
-        .iter()
-        .map(|file| (file.path.clone(), file.id.clone()))
-        .collect();
-    metadata
-        .edges
-        .retain(|edge| edge.kind != EdgeKind::ModuleDeclares);
-    for declaration in &metadata.module_declarations {
-        for target_file_id in declaration
-            .target_paths
-            .iter()
-            .filter_map(|path| file_ids_by_path.get(path))
-        {
-            metadata.edges.push(Edge {
-                from: declaration.from_item_id.clone(),
-                to: target_file_id.clone(),
-                kind: EdgeKind::ModuleDeclares,
-            });
-        }
-    }
+        compilation: CompilationIndex::default(),
+    };
+    metadata.compilation = compilation_index(&metadata, repo_root);
+    Ok(metadata)
 }
 
 fn load_reusable_index(cache_path: &Path) -> Option<IndexMetadata> {

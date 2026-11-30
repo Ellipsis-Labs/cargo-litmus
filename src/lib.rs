@@ -51,6 +51,7 @@ pub mod affected;
 pub mod cargo_graph;
 pub mod changed_files;
 pub mod cli;
+pub mod compilation;
 pub mod config;
 pub mod discovery;
 pub mod error;

@@ -11,7 +11,6 @@ use cargo_litmus::ferris::{AffectedCrate, AffectedWorkspace, FerrisAffectedRepor
 use cargo_litmus::indexer::{
     IndexMode, IndexOptions, build_index, build_or_update_index, defaulted_cache_path,
 };
-use cargo_litmus::model::EdgeKind;
 use git2::Repository;
 use tempfile::TempDir;
 
@@ -53,14 +52,14 @@ fn indexes_tracked_rust_files_and_writes_default_cache() {
     assert!(Path::new(&summary.cache_path).exists());
     assert!(
         metadata
-            .edges
+            .module_declarations
             .iter()
-            .any(|edge| edge.kind == EdgeKind::ModuleDeclares)
+            .any(|declaration| declaration.name == "foo")
     );
 }
 
 #[test]
-fn conditional_module_paths_reach_every_possible_source() {
+fn conditional_module_paths_record_every_alternative() {
     let repo = tracked_repo(&[
         (
             "src/lib.rs",
@@ -74,36 +73,13 @@ fn conditional_module_paths_reach_every_possible_source() {
         cache_path: None,
     })
     .unwrap();
-    let module = metadata
-        .items
+    let declaration = metadata
+        .module_declarations
         .iter()
-        .find(|item| {
-            item.name == "platform"
-                && item.file_id
-                    == metadata
-                        .files
-                        .iter()
-                        .find(|file| file.path == "src/lib.rs")
-                        .unwrap()
-                        .id
-        })
+        .find(|declaration| declaration.name == "platform")
         .unwrap();
-    for path in ["src/unix.rs", "src/platform.rs"] {
-        let file = metadata
-            .files
-            .iter()
-            .find(|file| file.path == path)
-            .unwrap();
-        assert!(
-            metadata
-                .edges
-                .iter()
-                .any(|edge| edge.kind == EdgeKind::ModuleDeclares
-                    && edge.from == module.id
-                    && edge.to == file.id),
-            "missing module edge to {path}"
-        );
-    }
+    assert_eq!(declaration.paths, vec!["unix.rs"]);
+    assert!(!declaration.unconditional_path);
 }
 
 #[test]
@@ -677,9 +653,9 @@ fn incremental_index_reuses_unchanged_files_and_reparses_changed_files() {
     );
     assert!(
         metadata
-            .edges
+            .module_declarations
             .iter()
-            .any(|edge| edge.kind == EdgeKind::ModuleDeclares && edge.to == foo.id)
+            .any(|declaration| declaration.file_id == root.id && declaration.name == "foo")
     );
 }
 

@@ -57,6 +57,7 @@ mod tests {
             module_declarations: Vec::new(),
             source_dependencies: Vec::new(),
             edges: Vec::new(),
+            compilation: Default::default(),
         };
 
         save_index(&path, &metadata).unwrap();
