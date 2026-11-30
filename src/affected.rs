@@ -4485,8 +4485,11 @@ mod platform;
                 .is_err()
         );
         assert!(
-            changed_workspace_dependencies(base, &format!("{base}bad = {{ package = 1 }}\n"))
-                .is_err()
+            changed_workspace_dependencies(
+                base,
+                &base.replace("serde = \"1\"", "serde = { package = 1 }")
+            )
+            .is_err()
         );
     }
 
