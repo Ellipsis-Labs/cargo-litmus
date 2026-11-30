@@ -1736,7 +1736,7 @@ fn normalize_path(path: &str) -> String {
         .to_string()
 }
 
-fn path_is_in_workspace(path: &str, workspace_path: &str) -> bool {
+pub(crate) fn path_is_in_workspace(path: &str, workspace_path: &str) -> bool {
     workspace_path.is_empty()
         || workspace_path == "."
         || path == workspace_path

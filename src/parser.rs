@@ -1,10 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
-use syn::Token;
 use syn::ext::IdentExt;
-use syn::parse::Parser;
-use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
@@ -312,27 +309,86 @@ impl<'ast> Visit<'ast> for FactsCollector<'_> {
     fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
         // `cfg_attr(..., doc = include_str!(...))` keeps its arguments as tokens.
         if let syn::Meta::List(list) = &attr.meta {
-            self.scan_tokens(list.tokens.clone(), false);
+            self.scan_tokens(list.tokens.clone(), MacroContext::Code);
         }
         syn::visit::visit_attribute(self, attr);
     }
 
+    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        for attr in &item.attrs {
+            self.visit_attribute(attr);
+        }
+        let context = if !item.mac.path.is_ident("macro_rules") {
+            MacroContext::Code
+        } else if item
+            .attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("macro_export"))
+        {
+            MacroContext::ExportedMacroRules
+        } else {
+            MacroContext::MacroRules
+        };
+        self.visit_macro_in(&item.mac, context);
+    }
+
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let context = if mac.path.is_ident("macro_rules") {
+            MacroContext::MacroRules
+        } else {
+            MacroContext::Code
+        };
+        self.visit_macro_in(mac, context);
+    }
+}
+
+/// Where tokens being scanned sit: ordinary code, or the body of a
+/// `macro_rules!`, whose includes resolve wherever the macro is invoked.
+#[derive(Clone, Copy, PartialEq)]
+enum MacroContext {
+    Code,
+    /// A macro usable only inside its own package.
+    MacroRules,
+    /// A `#[macro_export]` macro, which other packages may invoke.
+    ExportedMacroRules,
+}
+
+impl FactsCollector<'_> {
+    fn visit_macro_in(&mut self, mac: &syn::Macro, context: MacroContext) {
         let name = mac
             .path
             .segments
             .last()
             .map(|segment| segment.ident.to_string());
         match name.as_deref().and_then(include_kind) {
-            Some(kind) => self.push_include(kind, mac.tokens.clone()),
-            None => self.scan_tokens(mac.tokens.clone(), name.as_deref() == Some("macro_rules")),
+            Some(kind) => self.push_include(kind, mac.tokens.clone(), MacroContext::Code),
+            None => self.scan_tokens(mac.tokens.clone(), context),
         }
     }
-}
 
-impl FactsCollector<'_> {
-    fn push_include(&mut self, kind: SourceDependencyKind, arguments: TokenStream) {
-        let (origin, target_path) = match include_argument(arguments) {
+    fn push_include(
+        &mut self,
+        kind: SourceDependencyKind,
+        arguments: TokenStream,
+        context: MacroContext,
+    ) {
+        let argument = match (context, include_argument(arguments)) {
+            (MacroContext::Code, argument) => argument,
+            (_, IncludeArgument::OutDir) => return,
+            (MacroContext::ExportedMacroRules, _) => IncludeArgument::Opaque,
+            // A file-relative path resolves against the file that invokes
+            // the macro, which lies somewhere in this package.
+            (MacroContext::MacroRules, IncludeArgument::Literal(path))
+            | (
+                MacroContext::MacroRules,
+                IncludeArgument::Beneath {
+                    manifest_dir: false,
+                    directory: path,
+                },
+            ) => within_package(&path),
+            (MacroContext::MacroRules, argument) => argument,
+        };
+        let (origin, target_path) = match argument {
             IncludeArgument::Literal(path) => {
                 match normalize_lexical_path(&self.file_parent.join(&path))
                     .and_then(|target| path_to_repo_string(&target))
@@ -345,6 +401,22 @@ impl FactsCollector<'_> {
                 }
             }
             IncludeArgument::ManifestDir(suffix) => (IncludeOrigin::ManifestDir, suffix),
+            IncludeArgument::Beneath {
+                manifest_dir: true,
+                directory,
+            } => (IncludeOrigin::BeneathManifestDir, directory),
+            IncludeArgument::Beneath {
+                manifest_dir: false,
+                directory,
+            } => match normalize_lexical_path(&self.file_parent.join(&directory))
+                .and_then(|target| path_to_repo_string(&target))
+            {
+                Some(target) => (IncludeOrigin::BeneathFile, target),
+                None => (
+                    IncludeOrigin::Opaque,
+                    format!("{directory:?} lies outside the repository"),
+                ),
+            },
             IncludeArgument::OutDir => return,
             IncludeArgument::Opaque => (
                 IncludeOrigin::Opaque,
@@ -369,33 +441,29 @@ impl FactsCollector<'_> {
     }
 
     /// Find includes and `mod name;` declarations in a macro's tokens, which
-    /// syn leaves unparsed. Inside `macro_rules!` they resolve at each call
-    /// site, so they are opaque.
-    fn scan_tokens(&mut self, tokens: TokenStream, in_macro_rules: bool) {
+    /// syn leaves unparsed. A module file declared inside `macro_rules!`
+    /// depends on where the macro is invoked, so it is opaque.
+    fn scan_tokens(&mut self, tokens: TokenStream, context: MacroContext) {
         let tokens = tokens.into_iter().collect::<Vec<_>>();
-        let mut in_macro_rules = in_macro_rules;
+        let mut context = context;
         for (index, token) in tokens.iter().enumerate() {
             match token {
-                TokenTree::Group(group) => self.scan_tokens(group.stream(), in_macro_rules),
+                TokenTree::Group(group) => self.scan_tokens(group.stream(), context),
                 TokenTree::Ident(ident) => {
                     let name = ident.to_string();
                     let bang = matches!(
                         tokens.get(index + 1),
                         Some(TokenTree::Punct(punct)) if punct.as_char() == '!'
                     );
-                    if name == "macro_rules" && bang {
-                        in_macro_rules = true;
+                    if name == "macro_rules" && bang && context == MacroContext::Code {
+                        context = MacroContext::MacroRules;
                     } else if let Some(kind) = include_kind(&name)
                         && bang
                         && let Some(TokenTree::Group(arguments)) = tokens.get(index + 2)
                     {
-                        if in_macro_rules {
-                            self.push_opaque(kind, "an include inside macro_rules!");
-                        } else {
-                            self.push_include(kind, arguments.stream());
-                        }
+                        self.push_include(kind, arguments.stream(), context);
                     } else if name == "mod"
-                        && in_macro_rules
+                        && context != MacroContext::Code
                         && declares_module_file(&tokens[index + 1..])
                     {
                         self.push_opaque(
@@ -450,74 +518,151 @@ fn include_kind(name: &str) -> Option<SourceDependencyKind> {
     }
 }
 
+/// What an include macro's argument says about the included path.
 enum IncludeArgument {
+    /// A literal path, relative to the including file.
     Literal(String),
+    /// A path relative to the compiling package's root.
     ManifestDir(String),
+    /// A path litmus cannot see in full, beneath `directory`: relative to the
+    /// package root when `manifest_dir` is set, otherwise to the including
+    /// file.
+    Beneath {
+        manifest_dir: bool,
+        directory: String,
+    },
+    /// Build output under `OUT_DIR`.
     OutDir,
     Opaque,
 }
 
-/// Classify an include macro's argument: a literal path,
-/// `concat!(env!("CARGO_MANIFEST_DIR"), "/...")`, build output under
-/// `OUT_DIR`, or anything else.
+/// Classify an include macro's argument from its tokens, so that macro
+/// metavariables such as `$path` are understood: a string literal, or a
+/// `concat!` of an optional `env!("CARGO_MANIFEST_DIR")` or `env!("OUT_DIR")`
+/// followed by string literals and parts litmus cannot see. The literal
+/// prefix before the first unseen part bounds where the file can be.
 fn include_argument(arguments: TokenStream) -> IncludeArgument {
-    let Ok(arguments) = Punctuated::<syn::Expr, Token![,]>::parse_terminated.parse2(arguments)
-    else {
+    let arguments = split_arguments(arguments);
+    let [argument] = arguments.as_slice() else {
         return IncludeArgument::Opaque;
     };
-    let mut arguments = arguments.into_iter();
-    let (Some(argument), None) = (arguments.next(), arguments.next()) else {
-        return IncludeArgument::Opaque;
-    };
-    if let Some(path) = string_literal(&argument) {
+    if let Some(path) = string_literal(argument) {
         return IncludeArgument::Literal(path);
     }
-    let syn::Expr::Macro(concat) = &argument else {
-        return IncludeArgument::Opaque;
-    };
-    if !concat.mac.path.is_ident("concat") {
-        return IncludeArgument::Opaque;
-    }
-    let Ok(parts) = concat
-        .mac
-        .parse_body_with(Punctuated::<syn::Expr, Token![,]>::parse_terminated)
+    let [
+        TokenTree::Ident(concat),
+        TokenTree::Punct(bang),
+        TokenTree::Group(parts),
+    ] = argument.as_slice()
     else {
         return IncludeArgument::Opaque;
     };
-    let mut parts = parts.into_iter();
-    let Some(syn::Expr::Macro(env)) = parts.next() else {
-        return IncludeArgument::Opaque;
-    };
-    let Ok(variable) = env.mac.parse_body::<syn::LitStr>() else {
-        return IncludeArgument::Opaque;
-    };
-    if !env.mac.path.is_ident("env") {
+    if concat != "concat" || bang.as_char() != '!' {
         return IncludeArgument::Opaque;
     }
-    let mut suffix = String::new();
+    let mut parts = split_arguments(parts.stream()).into_iter().peekable();
+    let variable = parts.peek().and_then(|part| env_variable(part));
+    if variable.is_some() {
+        parts.next();
+    }
+    let mut prefix = String::new();
+    let mut complete = true;
     for part in parts {
-        let Some(text) = string_literal(&part) else {
-            return IncludeArgument::Opaque;
-        };
-        suffix.push_str(&text);
+        match string_literal(&part) {
+            Some(text) if complete => prefix.push_str(&text),
+            Some(_) => {}
+            None => complete = false,
+        }
     }
-    match (variable.value().as_str(), suffix.strip_prefix('/')) {
-        ("OUT_DIR", Some(suffix)) if !suffix.split('/').any(|part| part == "..") => {
+    match (variable.as_deref(), complete) {
+        (None, true) => IncludeArgument::Literal(prefix),
+        (None, false) => beneath(false, &prefix),
+        (Some("OUT_DIR"), _) if !prefix.split('/').any(|part| part == "..") => {
             IncludeArgument::OutDir
         }
-        ("CARGO_MANIFEST_DIR", Some(suffix)) => IncludeArgument::ManifestDir(suffix.to_string()),
+        (Some("CARGO_MANIFEST_DIR"), _) if prefix.is_empty() && !complete => beneath(true, ""),
+        (Some("CARGO_MANIFEST_DIR"), complete) => match prefix.strip_prefix('/') {
+            Some(suffix) if complete => IncludeArgument::ManifestDir(suffix.to_string()),
+            Some(suffix) => beneath(true, suffix),
+            None => IncludeArgument::Opaque,
+        },
         _ => IncludeArgument::Opaque,
     }
 }
 
-fn string_literal(expression: &syn::Expr) -> Option<String> {
-    match expression {
-        syn::Expr::Lit(syn::ExprLit {
-            lit: syn::Lit::Str(literal),
-            ..
-        }) => Some(literal.value()),
-        _ => None,
+/// The directory a path that starts with `prefix` lies beneath. An unseen
+/// part continues the prefix, so only its complete directories are known.
+fn beneath(manifest_dir: bool, prefix: &str) -> IncludeArgument {
+    let directory = prefix
+        .rsplit_once('/')
+        .map_or("", |(directory, _)| directory);
+    if directory.starts_with('/') || directory.split('/').any(|part| part == "..") {
+        return IncludeArgument::Opaque;
     }
+    IncludeArgument::Beneath {
+        manifest_dir,
+        directory: directory.to_string(),
+    }
+}
+
+/// A path that stays inside the package root, wherever in the package the
+/// including file is.
+fn within_package(path: &str) -> IncludeArgument {
+    if path.starts_with('/') || path.split('/').any(|part| part == "..") {
+        return IncludeArgument::Opaque;
+    }
+    IncludeArgument::Beneath {
+        manifest_dir: true,
+        directory: String::new(),
+    }
+}
+
+/// Split a macro's arguments on top-level commas, dropping a trailing one.
+fn split_arguments(tokens: TokenStream) -> Vec<Vec<TokenTree>> {
+    let mut arguments = vec![Vec::new()];
+    for token in tokens {
+        match &token {
+            TokenTree::Punct(punct) if punct.as_char() == ',' => arguments.push(Vec::new()),
+            _ => {
+                if let Some(argument) = arguments.last_mut() {
+                    argument.push(token);
+                }
+            }
+        }
+    }
+    if arguments.last().is_some_and(Vec::is_empty) {
+        arguments.pop();
+    }
+    arguments
+}
+
+fn string_literal(tokens: &[TokenTree]) -> Option<String> {
+    let [TokenTree::Literal(literal)] = tokens else {
+        return None;
+    };
+    syn::parse2::<syn::LitStr>(TokenTree::Literal(literal.clone()).into())
+        .ok()
+        .map(|literal| literal.value())
+}
+
+/// The variable `env!("NAME")` reads.
+fn env_variable(tokens: &[TokenTree]) -> Option<String> {
+    let [
+        TokenTree::Ident(env),
+        TokenTree::Punct(bang),
+        TokenTree::Group(arguments),
+    ] = tokens
+    else {
+        return None;
+    };
+    if env != "env" || bang.as_char() != '!' {
+        return None;
+    }
+    let arguments = split_arguments(arguments.stream());
+    let [name] = arguments.as_slice() else {
+        return None;
+    };
+    string_literal(name)
 }
 
 /// A module's literal `#[path]` values, conditional ones included, whether a
@@ -1080,6 +1225,55 @@ fn check() {
                     "src/expected.txt",
                     SourceDependencyKind::IncludeStr,
                     IncludeOrigin::File
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn records_partly_known_includes_beneath_their_directory() {
+        let parsed = parse_rust_file(
+            "src/lib.rs",
+            &file_node(),
+            r#"
+const ALL: &str = include_str!(concat!("fixtures/", "all.json"));
+macro_rules! decode {
+    ($path:literal) => { include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/idl/", $path)) };
+}
+macro_rules! fixture {
+    ($name:literal) => { include_str!(concat!("fixtures/", $name, ".json")) };
+}
+#[macro_export]
+macro_rules! exported {
+    ($name:literal) => { include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", $name)) };
+}
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            dependencies(&parsed),
+            vec![
+                (
+                    "src/fixtures/all.json",
+                    SourceDependencyKind::IncludeStr,
+                    IncludeOrigin::File
+                ),
+                (
+                    "idl",
+                    SourceDependencyKind::IncludeBytes,
+                    IncludeOrigin::BeneathManifestDir
+                ),
+                // Relative to whichever file in the package invokes the macro.
+                (
+                    "",
+                    SourceDependencyKind::IncludeStr,
+                    IncludeOrigin::BeneathManifestDir
+                ),
+                (
+                    "an argument that is not a literal path",
+                    SourceDependencyKind::IncludeStr,
+                    IncludeOrigin::Opaque
                 ),
             ]
         );

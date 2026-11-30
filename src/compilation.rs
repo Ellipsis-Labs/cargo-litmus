@@ -10,13 +10,16 @@
 //!
 //! Anything the walk cannot follow (a computed include path, a module declared
 //! inside `macro_rules!`, a file outside the repository or one that does not
-//! parse) marks its package uncertain instead of being dropped.
+//! parse) marks its package uncertain instead of being dropped. An include
+//! whose path is only partly known but confined to a directory of its own
+//! package does not, because a change beneath that directory already selects
+//! the package.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::affected::package_for_path;
+use crate::affected::{package_for_path, path_is_in_workspace};
 use crate::model::{
     CompilationIndex, FileReaders, IncludeOrigin, IndexMetadata, ModuleDeclarationNode,
     ModuleScope, Reach, SourceDependencyKind, SourceDependencyNode,
@@ -134,6 +137,7 @@ struct Facts {
 
 struct Walker<'a> {
     repo_root: &'a Path,
+    package_roots: Vec<&'a str>,
     indexed: HashMap<&'a str, Facts>,
     /// Facts of sources read from disk, or `None` when unreadable or invalid.
     unindexed: HashMap<String, Option<Facts>>,
@@ -177,6 +181,11 @@ impl<'a> Walker<'a> {
         }
         Self {
             repo_root,
+            package_roots: metadata
+                .packages
+                .iter()
+                .map(|package| package.root_path.as_str())
+                .collect(),
             indexed,
             unindexed: HashMap::new(),
             readers: BTreeMap::new(),
@@ -218,6 +227,17 @@ impl<'a> Walker<'a> {
                         self.uncertain(owner);
                         continue;
                     }
+                    IncludeOrigin::BeneathFile | IncludeOrigin::BeneathManifestDir => {
+                        let directory = if include.origin == IncludeOrigin::BeneathFile {
+                            Path::new(&include.target_path).to_path_buf()
+                        } else {
+                            Path::new(owner.package_root).join(&include.target_path)
+                        };
+                        if !self.confined_to_package(owner, &directory) {
+                            self.uncertain(owner);
+                        }
+                        continue;
+                    }
                 };
                 let Some(target) = ModuleFile::loaded(&target) else {
                     self.uncertain(owner);
@@ -253,6 +273,21 @@ impl<'a> Walker<'a> {
             self.uncertain(owner);
         }
         facts
+    }
+
+    /// Whether every file beneath `directory` belongs to `owner`'s package,
+    /// which a change to any of them already selects.
+    fn confined_to_package(&self, owner: &Owner<'_>, directory: &Path) -> bool {
+        let Some(directory) = normalize_lexical_path(directory)
+            .and_then(|directory| directory.to_str().map(|path| path.replace('\\', "/")))
+        else {
+            return false;
+        };
+        path_is_in_workspace(&directory, owner.package_root)
+            && !self
+                .package_roots
+                .iter()
+                .any(|root| *root != owner.package_root && path_is_in_workspace(root, &directory))
     }
 
     fn record(&mut self, path: &str, owner: &Owner<'_>, reach: Reach) {
@@ -613,5 +648,34 @@ mod tests {
         // package.
         assert_eq!(package_ids(&compilation, "audit/src/plugin.txt"), ["audit"]);
         assert_eq!(compilation.uncertain, ["audit", "helper"]);
+    }
+
+    #[test]
+    fn includes_confined_to_their_package_are_not_uncertain() {
+        let source = "macro_rules! idl {\n    ($path:literal) => { \
+                      include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/\", $path)) };\n}\n";
+        let metadata = index(
+            &[
+                ("decoders/src/lib.rs", source),
+                ("outer/src/lib.rs", source),
+                ("outer/inner/src/lib.rs", ""),
+            ],
+            vec![
+                package("decoders", "decoders"),
+                package("inner", "outer/inner"),
+                package("outer", "outer"),
+            ],
+            vec![
+                lib_target("decoders", "decoders/src/lib.rs"),
+                lib_target("inner", "outer/inner/src/lib.rs"),
+                lib_target("outer", "outer/src/lib.rs"),
+            ],
+        );
+
+        let compilation = compilation_index(&metadata, Path::new("/nonexistent"));
+
+        // A change beneath `outer` may belong to `inner`, so it would not select
+        // `outer`.
+        assert_eq!(compilation.uncertain, ["outer"]);
     }
 }

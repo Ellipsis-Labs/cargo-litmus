@@ -536,6 +536,37 @@ fn lockfile_change_selects_a_package_that_embeds_the_lockfile() {
     );
 }
 
+/// `decoders` reads its own files through a macro whose path litmus cannot
+/// see in full, but every such file lies inside `decoders`, so a lockfile
+/// change that reaches only `cli` leaves `decoders` and its dependent `app`
+/// alone.
+#[test]
+fn lockfile_change_ignores_includes_confined_to_their_package() {
+    let monorepo = Monorepo::new(vec![
+        ws("svc")
+            .lockfile()
+            .package(pkg("core"))
+            .package(pkg("cli").dep("core"))
+            .package(
+                pkg("decoders")
+                    .lib_source(
+                        "macro_rules! idl {\n    ($path:literal) => { \
+                         include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/idl/\", $path)) \
+                         };\n}\npub const TOKEN: &[u8] = idl!(\"token.json\");\n",
+                    )
+                    .file("idl/token.json", "{}\n"),
+            )
+            .package(pkg("app").dep("decoders")),
+    ]);
+    let lockfile = rewind_locked_dependency(&monorepo, "svc", "cli", "core");
+    check(
+        "lockfile_change_ignores_includes_confined_to_their_package",
+        monorepo,
+        &[edit("svc/Cargo.lock", &lockfile)],
+        &Expect::exact(&[target("svc/cli")]).forbid_global_fail_wide(),
+    );
+}
+
 /// `--staged` measures the index, but the selected tests build the working
 /// tree, so a staged lockfile that differs from it cannot be attributed.
 #[test]

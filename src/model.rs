@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
-pub const INDEX_VERSION: u32 = 11;
+pub const INDEX_VERSION: u32 = 12;
 
 #[derive(
     Archive, RkyvDeserialize, RkyvSerialize, Clone, Debug, Deserialize, PartialEq, Serialize,
@@ -154,7 +154,8 @@ pub enum Reach {
 pub struct SourceDependencyNode {
     pub source_path: String,
     /// The included path: repository-relative for `File`, relative to the
-    /// compiling package's root for `ManifestDir`, and a description of why it
+    /// compiling package's root for `ManifestDir`, the containing directory for
+    /// `BeneathFile` and `BeneathManifestDir`, and a description of why it
     /// cannot be resolved for `Opaque`.
     pub target_path: String,
     pub kind: SourceDependencyKind,
@@ -184,6 +185,13 @@ pub enum IncludeOrigin {
     ManifestDir,
     /// An argument litmus cannot resolve, so the included file is unknown.
     Opaque,
+    /// A path litmus cannot see in full, such as one built from a macro
+    /// argument, that lies beneath the directory in `target_path`, relative to
+    /// the repository.
+    BeneathFile,
+    /// As `BeneathFile`, with the directory relative to the compiling
+    /// package's root.
+    BeneathManifestDir,
 }
 
 #[derive(
