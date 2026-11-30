@@ -366,24 +366,30 @@ fn workspace_manifest_change_widens_only_its_own_workspace() {
 }
 
 /// Only `core` and its dependent `api` resolve the changed workspace
-/// dependency, so `cli` and a workspace-wide run are left out.
+/// dependency, so `cli` and a workspace-wide run are left out. Adding an
+/// entry no member uses selects nothing.
 #[test]
 fn workspace_dependency_change_selects_only_members_that_resolve_it() {
+    let manifest = |entries: &str| {
+        format!(
+            "[workspace]\nmembers = [\"core\", \"api\", \"cli\"]\nresolver = \
+             \"2\"\n\n[workspace.dependencies]\ncore = {{ path = \"core\"{entries}\n"
+        )
+    };
     let monorepo = Monorepo::new(vec![
         ws("svc")
             .lockfile()
-            .package(pkg("core"))
-            .package(pkg("api").dep("core"))
+            .file("Cargo.toml", &manifest(" }"))
+            .package(pkg("core").feature("extra", &[]))
+            .package(pkg("api").manifest_extra("[dependencies]\ncore = { workspace = true }"))
             .package(pkg("cli")),
     ]);
-    let manifest =
-        fs::read_to_string(monorepo.root().join("svc/Cargo.toml")).expect("read manifest");
     check(
         "workspace_dependency_change_selects_only_members_that_resolve_it",
         monorepo,
         &[edit(
             "svc/Cargo.toml",
-            &format!("{manifest}\n[workspace.dependencies]\ncore = {{ path = \"core\" }}\n"),
+            &manifest(", features = [\"extra\"] }\nunused = \"1\""),
         )],
         &Expect::exact(&[target("svc/core"), target("svc/api")]).forbid_global_fail_wide(),
     );
