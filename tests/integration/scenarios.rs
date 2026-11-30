@@ -1349,6 +1349,24 @@ fn documentation_change_outside_workspaces_selects_nothing() {
     );
 }
 
+/// `audit` embeds the guide through a `macro_rules!` wrapper litmus cannot
+/// see through, so an edit to an otherwise inert file still selects it.
+#[test]
+fn inert_file_selects_packages_with_unresolved_includes() {
+    let monorepo = Monorepo::new(vec![ws("core").package(pkg("math")).package(
+        pkg("audit").lib_source(
+            "macro_rules! embed {\n    ($path:literal) => { include_str!($path) };\n}\npub const \
+             GUIDE: &str = embed!(\"../../../docs/guide.md\");\n",
+        ),
+    )]);
+    check(
+        "inert_file_selects_packages_with_unresolved_includes",
+        monorepo,
+        &[create("docs/guide.md", "guide\n")],
+        &Expect::exact(&[target("core/audit")]).forbid_global_fail_wide(),
+    );
+}
+
 #[test]
 fn documentation_change_does_not_widen_a_rust_change() {
     let monorepo = Monorepo::new(vec![

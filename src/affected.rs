@@ -900,7 +900,24 @@ fn explain_inputs(
         }
 
         if let Some(reason) = inert_input_reason(path, metadata, config, configured_inputs) {
-            explanations.push(inert_explanation(path, &reason));
+            // The built-in inert list assumes no package reads the file, which
+            // a package with an include litmus cannot resolve breaks.
+            let readers = uncertain_packages(metadata).collect::<Vec<_>>();
+            if path.ends_with(".rs") || readers.is_empty() {
+                explanations.push(inert_explanation(path, &reason));
+                continue;
+            }
+            for package in &readers {
+                insert_package_closure(metadata, ferris, &package.id);
+            }
+            explanations.push(input_explanation_for_packages(
+                metadata,
+                path,
+                InputKind::Uncertain,
+                &format!("{reason}, but packages with includes litmus cannot resolve may read it"),
+                readers,
+                &[],
+            ));
             continue;
         }
 
