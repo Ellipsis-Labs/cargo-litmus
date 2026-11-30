@@ -808,7 +808,7 @@ fn explain_inputs(
                 .chain(
                     sources_embedding(metadata, path)
                         .into_iter()
-                        .filter_map(|source| package_for_path(metadata, source)),
+                        .flat_map(|source| packages_compiling(metadata, source)),
                 )
                 .collect::<Vec<_>>();
             for reader in &readers {
@@ -1415,6 +1415,23 @@ fn select_lockfile(
     {
         return Err("a source file outside every package embeds it".to_string());
     }
+    // A Rust source the index did not parse, such as one outside the analysis
+    // root, may embed the lockfile unseen.
+    let indexed = metadata
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect::<BTreeSet<_>>();
+    if metadata.source_dependencies.iter().any(|dependency| {
+        matches!(
+            dependency.kind,
+            SourceDependencyKind::Include | SourceDependencyKind::PathModule
+        ) && !indexed.contains(dependency.target_path.as_str())
+    }) {
+        return Err(
+            "an include or #[path] module names a source the index did not parse".to_string(),
+        );
+    }
     let head = head.ok_or("it is missing from the working tree")?;
     if fs::read_to_string(repo_root.join(path)).ok().as_deref() != Some(head) {
         return Err("it changed on disk while the index was built".to_string());
@@ -1513,19 +1530,56 @@ fn members_reached(
 }
 
 /// Sources that embed `path`: those that include it, and in turn those that
-/// include such a source or mount it as a module. One source file can be
-/// compiled into several packages this way.
+/// include such a source or mount it as a module, with or without `#[path]`.
+/// One source file can be compiled into several packages this way.
 fn sources_embedding<'a>(metadata: &'a IndexMetadata, path: &'a str) -> BTreeSet<&'a str> {
+    let file_paths = metadata
+        .files
+        .iter()
+        .map(|file| (file.id.as_str(), file.path.as_str()))
+        .collect::<BTreeMap<_, _>>();
     let mut sources = BTreeSet::new();
     let mut pending = vec![path];
     while let Some(target) = pending.pop() {
-        for dependency in &metadata.source_dependencies {
-            if dependency.target_path == target && sources.insert(dependency.source_path.as_str()) {
-                pending.push(&dependency.source_path);
+        let includers = metadata
+            .source_dependencies
+            .iter()
+            .filter(|dependency| dependency.target_path == target)
+            .map(|dependency| dependency.source_path.as_str());
+        let declarers = metadata
+            .module_declarations
+            .iter()
+            .filter(|declaration| declaration.target_paths.iter().any(|path| path == target))
+            .filter_map(|declaration| file_paths.get(declaration.file_id.as_str()).copied());
+        for source in includers.chain(declarers) {
+            if sources.insert(source) {
+                pending.push(source);
             }
         }
     }
     sources
+}
+
+/// Packages that compile `source`: the one whose root contains it, and any
+/// with a target rooted at it, which a custom target path can place outside
+/// the package's own directory.
+fn packages_compiling<'a>(metadata: &'a IndexMetadata, source: &str) -> Vec<&'a PackageNode> {
+    let mut packages = package_for_path(metadata, source)
+        .into_iter()
+        .collect::<Vec<_>>();
+    for target in metadata
+        .targets
+        .iter()
+        .filter(|target| target.src_path == source)
+    {
+        packages.extend(
+            metadata
+                .packages
+                .iter()
+                .find(|package| package.id == target.package_id),
+        );
+    }
+    packages
 }
 
 /// Whether the analysis root, a directory at or beneath the repository root,

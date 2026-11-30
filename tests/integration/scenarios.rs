@@ -681,6 +681,94 @@ fn lockfile_change_selects_every_package_that_compiles_an_embedding_source() {
     );
 }
 
+/// `audit`'s library target is rooted at `helper`'s source, which embeds the
+/// lockfile.
+#[test]
+fn lockfile_change_selects_a_package_whose_target_is_rooted_at_an_embedding_source() {
+    let monorepo = Monorepo::new(vec![
+        ws("svc")
+            .lockfile()
+            .package(pkg("core"))
+            .package(pkg("cli").dep("core"))
+            .package(
+                pkg("helper")
+                    .lib_source("pub const LOCKFILE: &str = include_str!(\"../../Cargo.lock\");\n"),
+            )
+            .package(pkg("audit").manifest_extra("[lib]\npath = \"../helper/src/lib.rs\"")),
+    ]);
+    let lockfile = rewind_locked_dependency(&monorepo, "svc", "cli", "core");
+    check(
+        "lockfile_change_selects_a_package_whose_target_is_rooted_at_an_embedding_source",
+        monorepo,
+        &[edit("svc/Cargo.lock", &lockfile)],
+        &Expect::exact(&[target("svc/cli"), target("svc/helper"), target("svc/audit")])
+            .forbid_global_fail_wide(),
+    );
+}
+
+/// `audit` mounts `helper`'s `shared` module, whose plain `mod child;` embeds
+/// the lockfile.
+#[test]
+fn lockfile_change_selects_a_package_that_mounts_a_module_tree_embedding_it() {
+    let monorepo = Monorepo::new(vec![
+        ws("svc")
+            .lockfile()
+            .package(pkg("core"))
+            .package(pkg("cli").dep("core"))
+            .package(
+                pkg("helper")
+                    .file("src/shared/mod.rs", "mod child;\n")
+                    .file(
+                        "src/shared/child.rs",
+                        "pub const LOCKFILE: &str = include_str!(\"../../../Cargo.lock\");\n",
+                    ),
+            )
+            .package(
+                pkg("audit")
+                    .lib_source("#[path = \"../../helper/src/shared/mod.rs\"]\nmod shared;\n"),
+            ),
+    ]);
+    let lockfile = rewind_locked_dependency(&monorepo, "svc", "cli", "core");
+    check(
+        "lockfile_change_selects_a_package_that_mounts_a_module_tree_embedding_it",
+        monorepo,
+        &[edit("svc/Cargo.lock", &lockfile)],
+        &Expect::exact(&[target("svc/cli"), target("svc/helper"), target("svc/audit")])
+            .forbid_global_fail_wide(),
+    );
+}
+
+/// `audit` includes `shared/embed.rs`, which lies outside `--root` and so is
+/// not indexed; it may embed the lockfile, so the lockfile is not attributed.
+#[test]
+fn lockfile_with_an_include_outside_the_root_widens_its_workspace() {
+    let monorepo = Monorepo::new(vec![
+        ws("svc")
+            .lockfile()
+            .package(pkg("core"))
+            .package(pkg("cli").dep("core"))
+            .package(pkg("audit").lib_source("include!(\"../../../shared/embed.rs\");\n")),
+    ]);
+    monorepo.write(
+        "shared/embed.rs",
+        "pub const LOCKFILE: &str = include_str!(\"../svc/Cargo.lock\");\n",
+    );
+    let lockfile = rewind_locked_dependency(&monorepo, "svc", "cli", "core");
+    let base = monorepo.commit("base");
+    monorepo.write("svc/Cargo.lock", &lockfile);
+    let head = monorepo.commit("head");
+    check_selection(
+        "lockfile_with_an_include_outside_the_root_widens_its_workspace",
+        &monorepo,
+        "svc",
+        &["--base", &base, "--head", &head],
+        &["svc/Cargo.lock"],
+        &Expect::exact(&[target("svc/core"), target("svc/cli"), target("svc/audit")])
+            .require_command(CommandExpectation::new("svc", CommandMode::WorkspaceWide))
+            .forbid_global_fail_wide(),
+    );
+}
+
 /// Sources outside `--root` are not indexed, so a lockfile there cannot be
 /// attributed.
 #[test]
