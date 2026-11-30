@@ -506,8 +506,7 @@ fn compute_affected_internal(
     // when a package at the workspace root owns it.
     for input in input_explanations.iter().filter(|input| {
         input.failed_wide && matches!(input.kind, InputKind::CargoLock | InputKind::CargoManifest)
-    })
-    {
+    }) {
         if !diff.unknown_files.contains(&input.path) {
             diff.unknown_files.push(input.path.clone());
         }
@@ -590,11 +589,17 @@ fn compute_affected_internal(
     } else {
         REASON_BUILD_FROM_FERRIS_WITH_UNCERTAINTY
     };
-    // A lockfile or workspace manifest selects packages for what they resolve
-    // or embed, not for the paths that changed, so the narrowing below, which
-    // reasons from the owners of changed paths, would discard them. That holds
-    // whether or not the file was attributed.
-    let lockfile_changed = !lockfile_selections.is_empty();
+    // A lockfile, or a workspace manifest attributed to members, selects
+    // packages for what they resolve or embed, not for the paths that changed,
+    // so the narrowing below, which reasons from the owners of changed paths,
+    // would discard them. That holds whether or not a lockfile was attributed;
+    // an unattributed workspace manifest widens its workspace instead.
+    let lockfile_changed = lockfile_selections.iter().any(|(path, selection)| {
+        matches!(cargo_input_kind(path), Some((InputKind::CargoLock, _)))
+            || selection
+                .as_ref()
+                .is_ok_and(|selection| !selection.packages.is_empty())
+    });
     let mut test_selection = if !lockfile_changed
         && configured_inputs
             .iter()
@@ -832,31 +837,49 @@ fn explain_inputs(
             }
             let (reason, attributed, failed_wide) = match lockfile_selections.get(path) {
                 Some(Ok(selection)) => {
+                    let mut attributed = selection.packages.clone();
+                    // Another workspace that depends on a member by path
+                    // builds it with that member's workspace dependencies,
+                    // but against its own lockfile, so a workspace manifest
+                    // also reaches the member's dependents there.
+                    if kind == InputKind::CargoManifest {
+                        for (package_id, _) in &selection.packages {
+                            for dependent in reverse_package_closure(metadata, package_id) {
+                                if !attributed.iter().any(|(id, _)| *id == dependent) {
+                                    attributed.push((dependent, false));
+                                }
+                            }
+                        }
+                    }
                     let packages_by_id = package_by_id(metadata);
-                    for (package_id, directly_affected) in &selection.packages {
+                    for (package_id, directly_affected) in &attributed {
                         if let Some(package) = packages_by_id.get(package_id) {
                             insert_affected_package(ferris, package, *directly_affected);
                         }
                     }
-                    (
-                        lockfile_reason(&kind, selection),
-                        selection.packages.as_slice(),
-                        false,
-                    )
+                    (lockfile_reason(&kind, selection), attributed, false)
                 }
-                // An unattributed lockfile or workspace manifest governs every member of its
-                // workspace, not only a package whose root holds it.
-                Some(Err(uncertainty)) => (format!("{reason}; {uncertainty}"), &[][..], true),
+                // An unattributed lockfile or workspace manifest governs every
+                // member of its workspace, not only a package whose root
+                // holds it.
+                Some(Err(uncertainty)) => (format!("{reason}; {uncertainty}"), Vec::new(), true),
                 None => (
                     reason.to_string(),
-                    &[][..],
+                    Vec::new(),
                     package.is_none() || kind == InputKind::CargoLock,
                 ),
             };
             explanations.push(InputExplanation {
                 cargo_changes,
                 failed_wide,
-                ..input_explanation_for_packages(metadata, path, kind, &reason, readers, attributed)
+                ..input_explanation_for_packages(
+                    metadata,
+                    path,
+                    kind,
+                    &reason,
+                    readers,
+                    &attributed,
+                )
             });
             continue;
         }
@@ -1464,8 +1487,16 @@ fn select_lockfile_packages(
                 InputKind::CargoLock => {
                     select_lockfile(options, repo_root, metadata, path, head.as_deref())
                 }
-                // A package's own manifest selects that package instead.
+                // A manifest without `[workspace]`, as of a member or a
+                // standalone package, selects its own package instead.
                 InputKind::CargoManifest => {
+                    let declares_workspace = head.as_deref().is_some_and(|head| {
+                        toml::from_str::<toml::Table>(head)
+                            .map_or(true, |manifest| manifest.contains_key("workspace"))
+                    });
+                    if !declares_workspace {
+                        return None;
+                    }
                     workspace_rooted_at(options, metadata, path, "Cargo.toml").ok()?;
                     select_workspace_manifest(options, repo_root, metadata, path, head.as_deref())
                 }
@@ -1504,12 +1535,13 @@ fn select_lockfile(
     })
 }
 
-/// A workspace manifest changed only in `[workspace.dependencies]` affects
-/// the members whose resolved closure contains a package a changed entry
-/// names, before or after the change. A changed version or source shows in
-/// the lockfile, but a changed feature does not, so the closure comes from
-/// the working-tree lockfile, which the selected tests build against. Any
-/// other change to the manifest can reach every member.
+/// A workspace manifest changed only in `[workspace.dependencies]`, or in
+/// the keys of the package at its root, affects the members whose resolved
+/// closure contains a package a changed entry names, before or after the
+/// change. A changed version or source shows in the lockfile, but a changed
+/// feature does not, so the closure comes from the working-tree lockfile,
+/// which the selected tests build against. Any other change to the manifest
+/// can reach every member.
 fn select_workspace_manifest(
     options: &AffectedOptions,
     repo_root: &Path,
@@ -1525,18 +1557,45 @@ fn select_workspace_manifest(
     }
     let lockfile = fs::read_to_string(repo_root.join(workspace_root).join("Cargo.lock"))
         .map_err(|_| "its workspace lockfile is not readable".to_string())?;
-    let change = dependency_change(&lockfile, &names).map_err(|uncertainty| uncertainty.to_string())?;
+    let change =
+        dependency_change(&lockfile, &names).map_err(|uncertainty| uncertainty.to_string())?;
     let packages = members_reached(&metadata.packages, &workspace.path, workspace_root, &change)?;
+    if packages.is_empty() && !change.changed_packages.is_empty() {
+        return Err("its changes reach no indexed member of its workspace".to_string());
+    }
     Ok(LockfileSelection {
         packages,
         changed_packages: names,
     })
 }
 
+/// Top-level manifest keys that configure the package a manifest declares.
+/// The package owning the manifest is selected for them like any package
+/// whose manifest changed.
+const PACKAGE_MANIFEST_KEYS: &[&str] = &[
+    "package",
+    "lib",
+    "bin",
+    "example",
+    "test",
+    "bench",
+    "dependencies",
+    "dev-dependencies",
+    "dev_dependencies",
+    "build-dependencies",
+    "build_dependencies",
+    "target",
+    "features",
+    "badges",
+    "lints",
+];
+
 /// The packages named by the `[workspace.dependencies]` entries that differ
-/// between two copies of a workspace manifest, or why a difference elsewhere
-/// rules attribution out. An entry names its package under `package`, or else
-/// under its own key.
+/// between two copies of a workspace manifest, or why a difference outside
+/// them and the root package's keys rules attribution out. An entry names its
+/// package under `package`, or else under its own key. An added or removed
+/// entry changes no build on its own: a member starts or stops inheriting it
+/// only by changing its own manifest, which is an input of its own.
 fn changed_workspace_dependencies(
     base: &str,
     head: &str,
@@ -1547,16 +1606,22 @@ fn changed_workspace_dependencies(
     let (mut base, mut head) = (parse(base)?, parse(head)?);
     let base_entries = take_workspace_dependencies(&mut base)?;
     let head_entries = take_workspace_dependencies(&mut head)?;
+    for key in PACKAGE_MANIFEST_KEYS {
+        base.remove(*key);
+        head.remove(*key);
+    }
     if base != head {
         return Err("it changes more than [workspace.dependencies]".to_string());
     }
     let mut names = BTreeSet::new();
-    for key in base_entries.keys().chain(head_entries.keys()) {
-        let entries = [base_entries.get(key), head_entries.get(key)];
-        if entries[0] == entries[1] {
+    for (key, base_entry) in &base_entries {
+        let Some(head_entry) = head_entries.get(key) else {
+            continue;
+        };
+        if base_entry == head_entry {
             continue;
         }
-        for entry in entries.into_iter().flatten() {
+        for entry in [base_entry, head_entry] {
             let package = match entry {
                 toml::Value::String(_) => Some(key.as_str()),
                 toml::Value::Table(entry) => match entry.get("package") {
@@ -4384,24 +4449,36 @@ mod platform;
 
     #[test]
     fn workspace_dependency_changes_name_the_packages_of_changed_entries() {
-        let base = "[workspace]\nmembers = [\"a\"]\n\n[workspace.dependencies]\nserde = \"1\"\n\
-                    tokio = \"1\"\nrenamed = { package = \"real\", version = \"1\" }\n";
-        let head = "[workspace]\nmembers = [\"a\"] # comment\n\n[workspace.dependencies]\n\
-                    serde = \"1\"\ntokio = { version = \"1\", features = [\"rt\"] }\n\
-                    renamed = { package = \"other\", version = \"1\" }\nadded = \"2\"\n";
+        let base = "[workspace]\nmembers = [\"a\"]\n\n[workspace.dependencies]\nserde = \
+                    \"1\"\ntokio = \"1\"\nrenamed = { package = \"real\", version = \"1\" }\n";
+        let head = "[workspace]\nmembers = [\"a\"] # comment\n\n[workspace.dependencies]\nserde = \
+                    \"1\"\ntokio = { version = \"1\", features = [\"rt\"] }\nrenamed = { package \
+                    = \"other\", version = \"1\" }\nadded = \"2\"\n";
         assert_eq!(
             changed_workspace_dependencies(base, head),
-            Ok(["added", "other", "real", "tokio"]
-                .map(String::from)
-                .into())
+            Ok(["other", "real", "tokio"].map(String::from).into())
+        );
+        let root_package = format!("[package]\nname = \"root\"\nversion = \"0.1.0\"\n\n{base}");
+        assert_eq!(
+            changed_workspace_dependencies(
+                &root_package,
+                &format!(
+                    "{}\n[dependencies]\nserde = \"1\"\n",
+                    root_package.replace("0.1.0", "0.2.0")
+                )
+            ),
+            Ok(BTreeSet::new())
         );
         assert_eq!(
             changed_workspace_dependencies(base, &format!("{base}# comment only\n")),
             Ok(BTreeSet::new())
         );
         assert!(
-            changed_workspace_dependencies(base, &format!("{base}\n[profile.dev]\nopt-level = 1\n"))
-                .is_err()
+            changed_workspace_dependencies(
+                base,
+                &format!("{base}\n[profile.dev]\nopt-level = 1\n")
+            )
+            .is_err()
         );
         assert!(
             changed_workspace_dependencies(base, &base.replace("[\"a\"]", "[\"a\", \"b\"]"))

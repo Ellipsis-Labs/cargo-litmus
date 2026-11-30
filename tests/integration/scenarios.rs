@@ -360,9 +360,7 @@ fn workspace_manifest_change_widens_only_its_own_workspace() {
         &Expect::exact(&[target("core/math")])
             .require_command(CommandExpectation::new("core", CommandMode::WorkspaceWide))
             .forbid_global_fail_wide()
-            .note(
-                "a profile change can reach every member; widening must stay in that workspace",
-            ),
+            .note("a profile change can reach every member; widening must stay in that workspace"),
         Some(payload),
     );
 }
@@ -860,6 +858,64 @@ fn lockfile_is_attributed_when_root_is_a_subdirectory() {
         &["--base", &base, "--head", &head],
         &["svc/Cargo.lock"],
         &Expect::exact(&[target("svc/cli")]).forbid_global_fail_wide(),
+    );
+}
+
+/// `sdk/state` builds `core/math` with `core`'s workspace dependencies, so a
+/// feature change there reaches it although `sdk`'s lockfile is untouched.
+#[test]
+fn workspace_dependency_change_reaches_dependents_in_other_workspaces() {
+    let manifest = |features: &str| {
+        format!(
+            "[workspace]\nmembers = [\"util\", \"math\", \"other\"]\nresolver = \
+             \"2\"\n\n[workspace.dependencies]\nutil = {{ path = \"util\"{features} }}\n"
+        )
+    };
+    let monorepo = Monorepo::new(vec![
+        ws("core")
+            .lockfile()
+            .file("Cargo.toml", &manifest(""))
+            .package(pkg("util").feature("loud", &[]))
+            .package(pkg("math").manifest_extra("[dependencies]\nutil = { workspace = true }"))
+            .package(pkg("other")),
+        ws("sdk").package(pkg("state").dep_at("math", "../../core/math")),
+    ]);
+    check(
+        "workspace_dependency_change_reaches_dependents_in_other_workspaces",
+        monorepo,
+        &[edit(
+            "core/Cargo.toml",
+            &manifest(", features = [\"loud\"]"),
+        )],
+        &Expect::exact(&[
+            target("core/util"),
+            target("core/math"),
+            target("sdk/state"),
+        ])
+        .forbid_global_fail_wide(),
+    );
+}
+
+/// A standalone package's manifest declares no workspace, so a metadata edit
+/// stays with the package as for any member.
+#[test]
+fn standalone_package_manifest_edit_stays_package_local() {
+    let solo = |description: &str| {
+        format!(
+            "[package]\nname = \"solo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{description}"
+        )
+    };
+    let monorepo = Monorepo::new(vec![
+        ws("solo")
+            .file("Cargo.toml", &solo(""))
+            .file("src/lib.rs", "pub fn solo() -> u32 { 1 }\n"),
+        ws("app").package(pkg("consumer").dep_at("solo", "../../solo")),
+    ]);
+    check(
+        "standalone_package_manifest_edit_stays_package_local",
+        monorepo,
+        &[edit("solo/Cargo.toml", &solo("description = \"solo\"\n"))],
+        &Expect::exact(&[target("solo/solo")]).forbid_global_fail_wide(),
     );
 }
 
