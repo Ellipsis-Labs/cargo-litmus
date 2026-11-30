@@ -18,7 +18,6 @@ use crate::model::{
     SpanRange,
 };
 use crate::nextest::{CommandNextestRunner, NextestRunner};
-use crate::parser::normalize_lexical_path;
 use crate::storage::load_index;
 
 const REASON_BUILD_FROM_FERRIS: &str = "ferris-wheel ripples selected affected packages";
@@ -1568,11 +1567,11 @@ fn packages_compiling<'a>(metadata: &'a IndexMetadata, source: &str) -> Vec<&'a 
     let mut packages = package_for_path(metadata, source)
         .into_iter()
         .collect::<Vec<_>>();
-    // Cargo reports a custom target path as written, `..` and all.
-    for target in metadata.targets.iter().filter(|target| {
-        normalize_lexical_path(Path::new(&target.src_path))
-            .is_some_and(|src_path| src_path == Path::new(source))
-    }) {
+    for target in metadata
+        .targets
+        .iter()
+        .filter(|target| target.src_path == source)
+    {
         packages.extend(
             metadata
                 .packages
