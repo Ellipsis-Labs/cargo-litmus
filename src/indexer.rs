@@ -202,7 +202,11 @@ pub fn build_or_update_index(
         }
     }
 
+    // The compilation map also reads Rust sources the index does not track.
     let identity_changed = portable_cache
+        || changed_paths
+            .iter()
+            .any(|path| path.ends_with(".rs") && !discovered_by_path.contains_key(path))
         || previous.git_head != git_head(&discovery.repo_root)
         || previous.tracked_file_list_hash != current_tracked_file_list_hash
         || current_cargo_graph_hash

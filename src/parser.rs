@@ -394,19 +394,26 @@ impl FactsCollector<'_> {
                         } else {
                             self.push_include(kind, arguments.stream());
                         }
-                    } else if name == "mod" && in_macro_rules {
+                    } else if name == "mod"
+                        && in_macro_rules
+                        && declares_module_file(&tokens[index + 1..])
+                    {
                         self.push_opaque(
                             SourceDependencyKind::Include,
-                            "a module declared inside macro_rules!",
+                            "a module file declared inside macro_rules!",
                         );
                     } else if name == "mod"
+                        && declares_module_file(&tokens[index + 1..])
                         && let Some(TokenTree::Ident(module)) = tokens.get(index + 1)
-                        && matches!(
-                            tokens.get(index + 2),
-                            Some(TokenTree::Punct(punct)) if punct.as_char() == ';'
-                        )
                     {
-                        let (paths, unconditional_path) = token_path_attributes(&tokens[..index]);
+                        let (paths, unconditional_path, opaque_path) =
+                            token_path_attributes(&tokens[..index]);
+                        if opaque_path {
+                            self.push_opaque(
+                                SourceDependencyKind::Include,
+                                "a #[path] that is not a literal",
+                            );
+                        }
                         self.facts.module_declarations.push(ModuleDeclaration {
                             name: module.unraw().to_string(),
                             scopes: self.scopes.clone(),
@@ -419,6 +426,19 @@ impl FactsCollector<'_> {
             }
         }
     }
+}
+
+/// Whether the tokens after `mod` declare an out-of-line module, `name;`,
+/// possibly named by a `macro_rules!` metavariable.
+fn declares_module_file(after_mod: &[TokenTree]) -> bool {
+    let after_mod = match after_mod {
+        [TokenTree::Punct(dollar), rest @ ..] if dollar.as_char() == '$' => rest,
+        rest => rest,
+    };
+    matches!(
+        after_mod,
+        [TokenTree::Ident(_), TokenTree::Punct(semicolon), ..] if semicolon.as_char() == ';'
+    )
 }
 
 fn include_kind(name: &str) -> Option<SourceDependencyKind> {
@@ -521,8 +541,9 @@ fn module_path_attributes(attrs: &[syn::Attribute]) -> (Vec<String>, bool, bool)
 }
 
 /// The `#[path]` attributes written as tokens just before a `mod` keyword,
-/// skipping a `pub` or `pub(...)` visibility.
-fn token_path_attributes(before: &[TokenTree]) -> (Vec<String>, bool) {
+/// skipping a `pub` or `pub(...)` visibility, as [`module_path_attributes`]
+/// reports them.
+fn token_path_attributes(before: &[TokenTree]) -> (Vec<String>, bool, bool) {
     let mut end = before.len();
     if end >= 2
         && matches!(&before[end - 1], TokenTree::Group(group) if group.delimiter() == Delimiter::Parenthesis)
@@ -534,6 +555,7 @@ fn token_path_attributes(before: &[TokenTree]) -> (Vec<String>, bool) {
     }
     let mut paths = Vec::new();
     let mut unconditional = false;
+    let mut opaque = false;
     while end >= 2 {
         let (TokenTree::Punct(hash), TokenTree::Group(group)) =
             (&before[end - 2], &before[end - 1])
@@ -546,11 +568,17 @@ fn token_path_attributes(before: &[TokenTree]) -> (Vec<String>, bool) {
         if let Ok(meta) = syn::parse2::<syn::Meta>(group.stream()) {
             let before_paths = paths.len();
             collect_path_attributes(&meta, &mut paths);
-            unconditional |= meta.path().is_ident("path") && paths.len() > before_paths;
+            if meta.path().is_ident("path") {
+                if paths.len() > before_paths {
+                    unconditional = true;
+                } else {
+                    opaque = true;
+                }
+            }
         }
         end -= 2;
     }
-    (paths, unconditional)
+    (paths, unconditional, opaque)
 }
 
 fn collect_path_attributes(meta: &syn::Meta, paths: &mut Vec<String>) {
@@ -1068,17 +1096,23 @@ const COMPUTED: &str = include_str!(env!("SCHEMA"));
 macro_rules! embed {
     ($path:literal) => { include_str!($path) };
 }
+macro_rules! module_file {
+    ($name:ident) => { mod $name; };
+}
+macro_rules! inline_module {
+    ($name:ident) => { mod $name { #[test] fn t() {} } };
+}
 "#,
         )
         .unwrap();
 
-        let origins = dependencies(&parsed)
-            .into_iter()
-            .map(|(_, kind, origin)| (kind, origin))
-            .collect::<Vec<_>>();
+        // An inline module loads no file, so only the four above are opaque.
         assert_eq!(
-            origins,
-            vec![(SourceDependencyKind::IncludeStr, IncludeOrigin::Opaque); 3]
+            dependencies(&parsed)
+                .into_iter()
+                .map(|(_, _, origin)| origin)
+                .collect::<Vec<_>>(),
+            vec![IncludeOrigin::Opaque; 4]
         );
     }
 }

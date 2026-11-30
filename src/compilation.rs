@@ -51,9 +51,8 @@ pub fn compilation_index(metadata: &IndexMetadata, repo_root: &Path) -> Compilat
             continue;
         };
         if walker
-            .readers
-            .get(&file.path)
-            .is_some_and(|readers| readers.package_ids.contains(&package.id))
+            .walked
+            .contains(&(file.path.clone(), package.id.clone()))
         {
             continue;
         }
@@ -137,9 +136,11 @@ struct Walker<'a> {
     repo_root: &'a Path,
     indexed: HashMap<&'a str, Facts>,
     /// Facts of sources read from disk, or `None` when unreadable or invalid.
-    unindexed: HashMap<PathBuf, Option<Facts>>,
+    unindexed: HashMap<String, Option<Facts>>,
     readers: BTreeMap<String, Readers>,
     uncertain: BTreeSet<String>,
+    /// Sources whose modules and includes were followed, by package id.
+    walked: HashSet<(String, String)>,
 }
 
 #[derive(Default)]
@@ -180,6 +181,7 @@ impl<'a> Walker<'a> {
             unindexed: HashMap::new(),
             readers: BTreeMap::new(),
             uncertain: BTreeSet::new(),
+            walked: HashSet::new(),
         }
     }
 
@@ -187,18 +189,24 @@ impl<'a> Walker<'a> {
         let mut pending = roots;
         let mut visited = HashSet::new();
         while let Some((file, reach)) = pending.pop() {
-            if !visited.insert(file.clone()) {
-                continue;
-            }
             let Some(path) = file.path.to_str().map(|path| path.replace('\\', "/")) else {
                 continue;
             };
             self.record(&path, owner, reach);
-            let Some(facts) = self.facts(owner, &file.path) else {
+            if !visited.insert(file.clone()) {
+                continue;
+            }
+            let Some(facts) = self.facts(owner, &path) else {
                 continue;
             };
+            self.walked
+                .insert((path.clone(), owner.package_id.to_string()));
             for declaration in &facts.modules {
-                pending.extend(child_modules(&file, declaration));
+                let (children, escapes) = child_modules(&file, declaration);
+                pending.extend(children);
+                if escapes {
+                    self.uncertain(owner);
+                }
             }
             for include in &facts.includes {
                 let target = match include.origin {
@@ -229,17 +237,16 @@ impl<'a> Walker<'a> {
 
     /// A source's facts, read from disk when the index did not parse it.
     /// `None` when the file does not exist, which the walk only records.
-    fn facts(&mut self, owner: &Owner<'_>, path: &Path) -> Option<Facts> {
-        if let Some(facts) = path.to_str().and_then(|path| self.indexed.get(path)) {
+    fn facts(&mut self, owner: &Owner<'_>, path: &str) -> Option<Facts> {
+        if let Some(facts) = self.indexed.get(path) {
             return Some(facts.clone());
         }
-        let absolute = self.repo_root.join(path);
-        if !absolute.is_file() {
+        if !self.repo_root.join(path).is_file() {
             return None;
         }
         let facts = self
             .unindexed
-            .entry(path.to_path_buf())
+            .entry(path.to_string())
             .or_insert_with(|| read_facts(self.repo_root, path))
             .clone();
         if facts.is_none() {
@@ -280,13 +287,13 @@ impl<'a> Walker<'a> {
 
 /// Parse a source the index skipped. A path that resolves outside the
 /// repository through a symlink is not read.
-fn read_facts(repo_root: &Path, path: &Path) -> Option<Facts> {
+fn read_facts(repo_root: &Path, path: &str) -> Option<Facts> {
     let absolute = repo_root.join(path).canonicalize().ok()?;
     if !absolute.starts_with(repo_root.canonicalize().ok()?) {
         return None;
     }
     let source = fs::read_to_string(&absolute).ok()?;
-    let facts = parse_compilation_facts(path.to_str()?, &source).ok()?;
+    let facts = parse_compilation_facts(path, &source).ok()?;
     Some(Facts {
         modules: facts.module_declarations,
         includes: facts.source_dependencies,
@@ -302,10 +309,14 @@ fn module_declaration(declaration: &ModuleDeclarationNode) -> ModuleDeclaration 
     }
 }
 
-/// The files `declaration` may load when it appears in `file`. Without
-/// evaluating cfg predicates, every `#[path]` alternative and, unless a plain
-/// `#[path]` applies, both default locations are possible.
-fn child_modules(file: &ModuleFile, declaration: &ModuleDeclaration) -> Vec<(ModuleFile, Reach)> {
+/// The files `declaration` may load when it appears in `file`, and whether
+/// one of them lies outside the repository. Without evaluating cfg predicates,
+/// every `#[path]` alternative and, unless a plain `#[path]` applies, both
+/// default locations are possible.
+fn child_modules(
+    file: &ModuleFile,
+    declaration: &ModuleDeclaration,
+) -> (Vec<(ModuleFile, Reach)>, bool) {
     let mut scopes = vec![(
         file.dir.clone(),
         Ownership::Owned {
@@ -319,10 +330,12 @@ fn child_modules(file: &ModuleFile, declaration: &ModuleDeclaration) -> Vec<(Mod
             .collect();
     }
     let mut children = Vec::new();
+    let mut escapes = false;
     for (dir, ownership) in scopes {
         for path in &declaration.paths {
-            if let Some(child) = ModuleFile::loaded(&dir.join(path)) {
-                children.push((child, Reach::PathModule));
+            match ModuleFile::loaded(&dir.join(path)) {
+                Some(child) => children.push((child, Reach::PathModule)),
+                None => escapes = true,
             }
         }
         if declaration.unconditional_path {
@@ -343,21 +356,23 @@ fn child_modules(file: &ModuleFile, declaration: &ModuleDeclaration) -> Vec<(Mod
             Reach::PathModule
         };
         let name = &declaration.name;
-        if let Some(path) = normalize_lexical_path(&base.join(format!("{name}.rs"))) {
-            children.push((
+        match normalize_lexical_path(&base.join(format!("{name}.rs"))) {
+            Some(path) => children.push((
                 ModuleFile {
                     path,
                     dir: base.clone(),
                     relative: Some(name.clone()),
                 },
                 reach,
-            ));
+            )),
+            None => escapes = true,
         }
-        if let Some(child) = ModuleFile::loaded(&base.join(name).join("mod.rs")) {
-            children.push((child, reach));
+        match ModuleFile::loaded(&base.join(name).join("mod.rs")) {
+            Some(child) => children.push((child, reach)),
+            None => escapes = true,
         }
     }
-    children
+    (children, escapes)
 }
 
 /// The directories and ownership inside `scope`, one per possible `#[path]`.
@@ -416,7 +431,7 @@ mod tests {
             .unwrap()
             .module_declarations
             .iter()
-            .flat_map(|declaration| child_modules(file, declaration))
+            .flat_map(|declaration| child_modules(file, declaration).0)
             .map(|(child, _)| child.path.to_string_lossy().replace('\\', "/"))
             .collect()
     }
@@ -450,6 +465,13 @@ mod tests {
             ["src/local/b.rs"]
         );
         assert!(children(&foo, "fn f() { mod local { mod b; } }").is_empty());
+
+        let facts =
+            parse_compilation_facts("src/lib.rs", "#[path = \"../../outside.rs\"] mod outside;")
+                .unwrap();
+        let (children, escapes) = child_modules(&root, &facts.module_declarations[0]);
+        assert!(children.is_empty());
+        assert!(escapes);
     }
 
     fn package(id: &str, root_path: &str) -> PackageNode {
@@ -552,7 +574,12 @@ mod tests {
                 ),
                 (
                     "audit/src/extra.rs",
-                    "const D: &str = include_str!(\"data.json\");\n",
+                    "const D: &str = include_str!(\"data.json\");\nconst S: &str = \
+                     include_str!(\"plugin.rs\");\n",
+                ),
+                (
+                    "audit/src/plugin.rs",
+                    "const P: &str = include_str!(\"plugin.txt\");\n",
                 ),
             ],
             vec![package("audit", "audit"), package("helper", "helper")],
@@ -582,6 +609,9 @@ mod tests {
                 .readers("audit/src/data.json")
                 .is_some_and(|readers| readers.target_ids.is_empty())
         );
+        // A source embedded as data is still walked as a source for its own
+        // package.
+        assert_eq!(package_ids(&compilation, "audit/src/plugin.txt"), ["audit"]);
         assert_eq!(compilation.uncertain, ["audit", "helper"]);
     }
 }

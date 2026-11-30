@@ -15,7 +15,7 @@ use crate::indexer::{IndexOptions, IndexSummary, build_or_update_index};
 use crate::lockfile::{LockfileChange, lockfile_change};
 use crate::model::{
     FileNode, INDEX_VERSION, IncludeOrigin, IndexMetadata, ItemKind, ItemNode, PackageNode, Reach,
-    SpanRange,
+    SpanRange, TargetNode,
 };
 use crate::nextest::{CommandNextestRunner, NextestRunner};
 use crate::storage::load_index;
@@ -872,7 +872,17 @@ fn explain_inputs(
             continue;
         }
 
+        // A file no package owns still selects every package with an include
+        // litmus cannot resolve, which may read it.
+        let select_uncertain = |ferris: &mut FerrisAffectedReport| {
+            if !path.ends_with(".rs") {
+                for package in uncertain_packages(metadata) {
+                    insert_package_closure(metadata, ferris, &package.id);
+                }
+            }
+        };
         if looks_generated_input(path) {
+            select_uncertain(ferris);
             explanations.push(InputExplanation {
                 path: path.clone(),
                 kind: InputKind::Uncertain,
@@ -923,6 +933,7 @@ fn explain_inputs(
             continue;
         }
 
+        select_uncertain(ferris);
         explanations.push(InputExplanation {
             path: path.clone(),
             kind: InputKind::Uncertain,
@@ -1053,18 +1064,24 @@ fn packages_compiling<'a>(metadata: &'a IndexMetadata, path: &str) -> Vec<&'a Pa
 fn packages_reading<'a>(metadata: &'a IndexMetadata, path: &str) -> Vec<&'a PackageNode> {
     let mut packages = packages_compiling(metadata, path);
     if !path.ends_with(".rs") {
-        for uncertain in &metadata.compilation.uncertain {
-            if !packages.iter().any(|package| package.id == *uncertain)
-                && let Some(package) = metadata
-                    .packages
-                    .iter()
-                    .find(|package| package.id == *uncertain)
-            {
+        for package in uncertain_packages(metadata) {
+            if !packages.iter().any(|known| known.id == package.id) {
                 packages.push(package);
             }
         }
     }
     packages
+}
+
+/// Packages with an include litmus cannot resolve, which may read any file.
+fn uncertain_packages(metadata: &IndexMetadata) -> impl Iterator<Item = &PackageNode> {
+    metadata.packages.iter().filter(|package| {
+        metadata
+            .compilation
+            .uncertain
+            .binary_search(&package.id)
+            .is_ok()
+    })
 }
 
 fn cargo_input_kind(path: &str) -> Option<(InputKind, &'static str)> {
@@ -1934,18 +1951,21 @@ fn exclude_test_only_dependents(
         .filter(|file| !diff.unknown_files.contains(&file.path))
         .filter(|file| !diff.inert_files.contains(&file.path))
     {
+        if is_included_source(metadata, &file.path) {
+            // Included sources change what every package compiling them builds.
+            propagating_package_ids.extend(
+                packages_compiling(metadata, &file.path)
+                    .into_iter()
+                    .map(|package| package.id.clone()),
+            );
+            continue;
+        }
         let Some(package) = package_for_path(metadata, &file.path) else {
             continue;
         };
-        if propagating_package_ids.contains(&package.id) {
-            continue;
+        if !propagating_package_ids.contains(&package.id) {
+            test_only_package_ids.insert(package.id.clone());
         }
-        if is_included_source(metadata, &file.path) {
-            // Included sources change the library that dependents consume.
-            propagating_package_ids.insert(package.id.clone());
-            continue;
-        }
-        test_only_package_ids.insert(package.id.clone());
     }
     test_only_package_ids.retain(|package_id| !propagating_package_ids.contains(package_id));
     if test_only_package_ids.is_empty() {
@@ -2130,7 +2150,7 @@ fn select_test_crates_with_configured_inputs(
         .collect::<Vec<_>>();
     let changed_packages = known_changed_paths
         .iter()
-        .flat_map(|path| packages_compiling(metadata, path))
+        .flat_map(|path| packages_reading(metadata, path))
         .map(|package| package.id.clone())
         .collect::<BTreeSet<_>>();
     let test_source_packages = known_changed_paths
@@ -2225,12 +2245,9 @@ fn select_test_crates_with_configured_inputs(
 
     let selection_is_only_bin_entrypoints = !changed_packages.is_empty()
         && !included_source_changes
-        && known_changed_paths.iter().all(|path| {
-            metadata
-                .targets
-                .iter()
-                .any(|target| target.is_bin() && target.src_path == *path)
-        });
+        && known_changed_paths
+            .iter()
+            .all(|path| bin_entrypoint_package(metadata, path).is_some());
     if !selection_is_only_bin_entrypoints {
         // Do not infer that production behavior is package-local from item visibility
         // or an unchanged Rust signature. Private code can be reached through
@@ -2725,7 +2742,7 @@ fn changed_production_package_ids(metadata: &IndexMetadata, diff: &DiffResult) -
             }) {
                 return Vec::new();
             }
-            packages_compiling(metadata, &file.path)
+            packages_reading(metadata, &file.path)
                 .into_iter()
                 .map(|package| package.id.clone())
                 .collect()
@@ -3155,7 +3172,29 @@ fn package_selection_reasons(
         .collect()
 }
 
+/// Whether a target that `expected` rejects compiles `path`.
+fn compiled_by_target_other_than(
+    metadata: &IndexMetadata,
+    path: &str,
+    expected: impl Fn(&TargetNode) -> bool,
+) -> bool {
+    metadata.compilation.readers(path).is_some_and(|readers| {
+        readers.target_ids.iter().any(|target_id| {
+            metadata
+                .targets
+                .iter()
+                .find(|target| target.id == *target_id)
+                .is_some_and(|target| !expected(target))
+        })
+    })
+}
+
+/// The package whose binary target is rooted at `path`, unless a target other
+/// than a binary also compiles it.
 fn bin_entrypoint_package(metadata: &IndexMetadata, path: &str) -> Option<String> {
+    if compiled_by_target_other_than(metadata, path, TargetNode::is_bin) {
+        return None;
+    }
     metadata
         .targets
         .iter()
@@ -3204,19 +3243,11 @@ fn is_package_src_path(package: &PackageNode, path: &str) -> bool {
 fn is_test_source_path(metadata: &IndexMetadata, path: &str) -> bool {
     // A file that a library, binary, or build script compiles is not test-only,
     // wherever it lives.
-    if metadata.compilation.readers(path).is_some_and(|readers| {
-        readers.target_ids.iter().any(|target_id| {
-            metadata
-                .targets
-                .iter()
-                .find(|target| target.id == *target_id)
-                .is_some_and(|target| {
-                    !target
-                        .kind
-                        .iter()
-                        .all(|kind| matches!(kind.as_str(), "test" | "bench" | "example"))
-                })
-        })
+    if compiled_by_target_other_than(metadata, path, |target| {
+        target
+            .kind
+            .iter()
+            .all(|kind| matches!(kind.as_str(), "test" | "bench" | "example"))
     }) {
         return false;
     }
