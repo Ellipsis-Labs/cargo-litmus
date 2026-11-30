@@ -34,6 +34,7 @@ pub fn parse_rust_file(
         file_parent: Path::new(repo_relative_path).parent(),
         parent_item_id: None,
         parent_path: Vec::new(),
+        inline_modules: Vec::new(),
         cfg_test_depth: 0,
         items: Vec::new(),
         edges: Vec::new(),
@@ -69,6 +70,9 @@ struct Collector<'a> {
     file_parent: Option<&'a Path>,
     parent_item_id: Option<String>,
     parent_path: Vec<String>,
+    /// For each enclosing inline module, the directory names it may give its
+    /// children.
+    inline_modules: Vec<Vec<String>>,
     cfg_test_depth: usize,
     items: Vec<ItemNode>,
     edges: Vec<Edge>,
@@ -90,6 +94,11 @@ impl Collector<'_> {
 
         if let syn::Item::Mod(item_mod) = item {
             if let Some((_, items)) = &item_mod.content {
+                let (mut names, unconditional_path) = module_path_attributes(item_mod);
+                if !unconditional_path {
+                    names.push(item_mod.ident.to_string());
+                }
+                self.inline_modules.push(names);
                 self.with_cfg_test(in_cfg_test, |collector| {
                     collector.with_parent(item_id, local_name, |collector| {
                         for child in items {
@@ -97,6 +106,7 @@ impl Collector<'_> {
                         }
                     });
                 });
+                self.inline_modules.pop();
             } else {
                 let (target_paths, explicit_path) = self.resolve_module_paths(item_mod);
                 if !target_paths.is_empty() {
@@ -251,46 +261,63 @@ impl Collector<'_> {
         let Some(parent) = self.file_parent else {
             return (Vec::new(), false);
         };
-        let mut explicit_paths = Vec::new();
-        let mut unconditional_path = false;
-        for attr in &item_mod.attrs {
-            if attr.path().is_ident("path") {
-                unconditional_path = true;
-            }
-            collect_path_attributes(&attr.meta, &mut explicit_paths);
+        // Outside `mod.rs`, children live in a directory named after the
+        // file, except in a crate root, which cannot be told apart here. Each
+        // enclosing inline module adds a directory beneath that.
+        let mut directories = vec![parent.to_path_buf()];
+        if let Some(stem) = Path::new(self.repo_relative_path)
+            .file_stem()
+            .filter(|stem| *stem != "mod")
+        {
+            directories.push(parent.join(stem));
         }
+        for names in &self.inline_modules {
+            directories = directories
+                .iter()
+                .flat_map(|directory| names.iter().map(move |name| directory.join(name)))
+                .collect();
+        }
+        let (explicit_paths, unconditional_path) = module_path_attributes(item_mod);
         let explicit_path = !explicit_paths.is_empty();
+        // A `#[path]` is relative to the file's directory, or inside an
+        // inline module to that module's directory.
+        let bases = if self.inline_modules.is_empty() {
+            vec![parent.to_path_buf()]
+        } else {
+            directories.clone()
+        };
         let mut paths = explicit_paths
-            .into_iter()
-            .filter_map(|explicit| normalize_lexical_path(&parent.join(explicit)))
-            .filter_map(|target| path_to_repo_string(&target))
+            .iter()
+            .flat_map(|explicit| bases.iter().map(move |base| base.join(explicit)))
             .collect::<Vec<_>>();
         // Without evaluating cfg predicates, every conditional path and the
         // ordinary module locations remain possible compilation inputs.
         if !unconditional_path {
             let module_name = item_mod.ident.to_string();
-            // Outside `mod.rs`, children live in a directory named after the
-            // file, except in a crate root, which cannot be told apart here.
-            let mut directories = vec![parent.to_path_buf()];
-            if let Some(stem) = Path::new(self.repo_relative_path)
-                .file_stem()
-                .filter(|stem| *stem != "mod")
-            {
-                directories.push(parent.join(stem));
-            }
             for directory in directories {
-                paths.extend(
-                    [
-                        directory.join(format!("{module_name}.rs")),
-                        directory.join(&module_name).join("mod.rs"),
-                    ]
-                    .iter()
-                    .filter_map(|path| path_to_repo_string(path)),
-                );
+                paths.push(directory.join(format!("{module_name}.rs")));
+                paths.push(directory.join(&module_name).join("mod.rs"));
             }
         }
+        let paths = paths
+            .iter()
+            .filter_map(|path| normalize_lexical_path(path))
+            .filter_map(|path| path_to_repo_string(&path))
+            .collect();
         (paths, explicit_path)
     }
+}
+
+/// A module's `#[path]` values, conditional ones included, and whether one
+/// applies unconditionally.
+fn module_path_attributes(item_mod: &syn::ItemMod) -> (Vec<String>, bool) {
+    let mut paths = Vec::new();
+    let mut unconditional = false;
+    for attr in &item_mod.attrs {
+        unconditional |= attr.path().is_ident("path");
+        collect_path_attributes(&attr.meta, &mut paths);
+    }
+    (paths, unconditional)
 }
 
 struct IncludeCollector<'a> {
@@ -663,6 +690,26 @@ mod tests {
 
         assert_eq!(parsed.module_declarations.len(), 1);
         assert_eq!(parsed.module_declarations[0].target_paths[0], "src/foo.rs");
+    }
+
+    #[test]
+    fn child_modules_resolve_beneath_files_and_inline_modules() {
+        let parsed = parse_rust_file(
+            "src/parent.rs",
+            &file_node(),
+            "mod outer {\n    mod child;\n}\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            parsed.module_declarations[0].target_paths,
+            vec![
+                "src/outer/child.rs",
+                "src/outer/child/mod.rs",
+                "src/parent/outer/child.rs",
+                "src/parent/outer/child/mod.rs",
+            ]
+        );
     }
 
     #[test]

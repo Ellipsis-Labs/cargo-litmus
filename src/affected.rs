@@ -1432,6 +1432,11 @@ fn select_lockfile(
         .targets
         .iter()
         .any(|target| unparsed(&target.src_path))
+        || metadata
+            .module_declarations
+            .iter()
+            .flat_map(|declaration| &declaration.target_paths)
+            .any(|path| unparsed(path))
     {
         return Err("a package compiles a source the index did not parse".to_string());
     }

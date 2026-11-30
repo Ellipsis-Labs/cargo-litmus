@@ -92,8 +92,8 @@ the supplied changes and repository fingerprints require no update. Adding or
 removing Rust sources refreshes Cargo metadata to discover automatic targets.
 
 Index format version 11 rebuilds older caches to resolve `..` in Cargo target
-paths and to record child-module locations beside non-`mod.rs` files; existing
-base caches should be regenerated for structural comparisons.
+paths and to record child-module locations beneath non-`mod.rs` files and inline
+modules; existing base caches should be regenerated for structural comparisons.
 
 ## How inputs select tests
 

@@ -682,7 +682,7 @@ fn lockfile_change_selects_every_package_that_compiles_an_embedding_source() {
 }
 
 /// `audit`'s library target is rooted at `helper`'s source, whose module
-/// tree embeds the lockfile two levels down.
+/// tree embeds the lockfile through an inline module and two files.
 #[test]
 fn lockfile_change_selects_a_package_whose_target_is_rooted_at_an_embedding_source() {
     let monorepo = Monorepo::new(vec![
@@ -692,11 +692,11 @@ fn lockfile_change_selects_a_package_whose_target_is_rooted_at_an_embedding_sour
             .package(pkg("cli").dep("core"))
             .package(
                 pkg("helper")
-                    .lib_source("mod parent;\n")
-                    .file("src/parent.rs", "mod child;\n")
+                    .lib_source("mod outer {\n    mod parent;\n}\n")
+                    .file("src/outer/parent.rs", "mod child;\n")
                     .file(
-                        "src/parent/child.rs",
-                        "pub const LOCKFILE: &str = include_str!(\"../../../Cargo.lock\");\n",
+                        "src/outer/parent/child.rs",
+                        "pub const LOCKFILE: &str = include_str!(\"../../../../Cargo.lock\");\n",
                     ),
             )
             .package(pkg("audit").manifest_extra("[lib]\npath = \"../helper/src/lib.rs\"")),
