@@ -217,6 +217,18 @@ fn open_repository(root: &Path) -> Result<Repository> {
     })
 }
 
+/// The first parent of the checked-out `HEAD` in the repository that contains
+/// `root`, when `HEAD` is a merge commit whose second parent is `revision`:
+/// the commit the merge brought `revision` into.
+pub fn merge_target(root: &Path, revision: &str) -> Option<String> {
+    let repo = open_repository(root).ok()?;
+    let head = repo.head().ok()?.peel_to_commit().ok()?;
+    if head.parent_count() != 2 || head.parent_id(1).ok()? != revision_oid(&repo, revision).ok()? {
+        return None;
+    }
+    Some(head.parent_id(0).ok()?.to_string())
+}
+
 fn revision_oid(repo: &Repository, revision: &str) -> Result<Oid> {
     let object = repo.revparse_single(revision)?;
     let commit = object.peel(ObjectType::Commit)?;

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::changed_files::{
     ChangeSource, ChangedFileInput, ChangedLineRange, file_at, merge_changed_file_inputs,
-    repository_root,
+    merge_target, repository_root,
 };
 use crate::config::{ConfiguredInput, LitmusConfig, RuleSelection};
 use crate::error::Result;
@@ -1528,6 +1528,8 @@ fn select_lockfile(
     // measured change ends at: an uncommitted or unstaged rewrite cannot
     // stand in for it.
     let mut heads = vec![head.to_string()];
+    // The revision the checkout is compared against, when not the base.
+    let mut checkout_base = None;
     let base_revision = match &options.change_source {
         Some(ChangeSource::Worktree) => "HEAD",
         Some(ChangeSource::Staged) => {
@@ -1552,11 +1554,14 @@ fn select_lockfile(
             }
             // The checkout may differ from the named head (CI commonly tests
             // a merge commit while naming the pull request's head), in which
-            // case the lockfile is attributed for both.
+            // case the lockfile is attributed for both. A merge of the named
+            // head is compared with the commit it merged into, so changes
+            // already on that branch are not attributed to this one.
             let requested = file_at(repo_root, Some(revision), path)
                 .ok_or("the head revision has no readable copy")?;
             if requested != head {
                 heads.push(requested);
+                checkout_base = merge_target(repo_root, revision);
             }
             base
         }
@@ -1569,9 +1574,15 @@ fn select_lockfile(
     if heads.iter().all(|head| *head == base) {
         return Err("it does not differ from the base revision".to_string());
     }
+    let checkout_base = match checkout_base {
+        Some(revision) => file_at(repo_root, Some(&revision), path)
+            .ok_or("the merged-into revision has no readable copy")?,
+        None => base.clone(),
+    };
     let mut change = LockfileChange::default();
-    for head in &heads {
-        change.merge(lockfile_change(&base, head).map_err(|uncertainty| uncertainty.to_string())?);
+    for (index, head) in heads.iter().enumerate() {
+        let base = if index == 0 { &checkout_base } else { &base };
+        change.merge(lockfile_change(base, head).map_err(|uncertainty| uncertainty.to_string())?);
     }
     let packages = members_reached(&metadata.packages, &workspace.path, workspace_root, &change)?;
     // Every locked package is in the closure of some workspace member, so a

@@ -839,6 +839,49 @@ fn lockfile_is_attributed_when_root_is_a_subdirectory() {
     );
 }
 
+/// CI checks out the merge of the pull request into `master`, whose lockfile
+/// also carries `master`'s own change since the pull request branched
+/// (`api`'s edge). Only the pull request's change (`cli`'s edge) is
+/// attributed.
+#[test]
+fn merge_checkout_attributes_only_the_merged_branch_lockfile_change() {
+    let monorepo = Monorepo::new(vec![
+        ws("svc")
+            .lockfile()
+            .package(pkg("core"))
+            .package(pkg("api").dep("core"))
+            .package(pkg("cli").dep("core")),
+    ]);
+    let full = fs::read_to_string(monorepo.root().join("svc/Cargo.lock")).expect("read lockfile");
+    let (api_entry, api_locked) = locked_edge("api", "core");
+    let (cli_entry, cli_locked) = locked_edge("cli", "core");
+    assert!(
+        full.contains(&api_locked) && full.contains(&cli_locked),
+        "{full}"
+    );
+    let without_api = full.replace(&api_locked, &api_entry);
+    let without_cli = full.replace(&cli_locked, &cli_entry);
+    monorepo.write(
+        "svc/Cargo.lock",
+        &without_api.replace(&cli_locked, &cli_entry),
+    );
+    let base = monorepo.commit("base");
+    monorepo.write("svc/Cargo.lock", &without_api);
+    let pull = monorepo.commit("pull request");
+    monorepo.write("svc/Cargo.lock", &without_cli);
+    let master = monorepo.commit_with_parents("master", &[&base]);
+    monorepo.write("svc/Cargo.lock", &full);
+    monorepo.commit_with_parents("merge", &[&master, &pull]);
+    check_selection(
+        "merge_checkout_attributes_only_the_merged_branch_lockfile_change",
+        &monorepo,
+        "",
+        &["--base", &base, "--head", &pull],
+        &["svc/Cargo.lock"],
+        &Expect::exact(&[target("svc/cli")]).forbid_global_fail_wide(),
+    );
+}
+
 /// `lockfile` with an edge from `package`, which locks no dependencies, to
 /// `dependency`.
 fn with_locked_dependency(lockfile: &str, package: &str, dependency: &str) -> String {
