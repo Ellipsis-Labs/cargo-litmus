@@ -491,9 +491,12 @@ fn compute_affected_internal(
         .collect::<BTreeSet<_>>();
     diff.unknown_files
         .retain(|path| !mapped_paths.contains(path.as_str()));
-    // An input that failed wide widens its workspace even when the index
-    // holds it, such as a source no package compiles.
-    for input in input_explanations.iter().filter(|input| input.failed_wide) {
+    // An unattributed lockfile widens its workspace even when a package at the
+    // workspace root owns it.
+    for input in input_explanations
+        .iter()
+        .filter(|input| input.failed_wide && input.kind == InputKind::CargoLock)
+    {
         if !diff.unknown_files.contains(&input.path) {
             diff.unknown_files.push(input.path.clone());
         }
