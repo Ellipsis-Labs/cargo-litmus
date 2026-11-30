@@ -344,7 +344,7 @@ fn collect_path_attributes(meta: &syn::Meta, paths: &mut Vec<String>) {
     }
 }
 
-fn normalize_lexical_path(path: &Path) -> Option<PathBuf> {
+pub(crate) fn normalize_lexical_path(path: &Path) -> Option<PathBuf> {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
