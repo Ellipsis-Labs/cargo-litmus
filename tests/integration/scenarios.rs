@@ -346,7 +346,7 @@ fn mixed_test_only_change_does_not_pull_in_its_dependents() {
 #[test]
 fn workspace_manifest_change_widens_only_its_own_workspace() {
     let monorepo = Monorepo::new(vec![
-        ws("core").package(pkg("math")),
+        ws("core").lockfile().package(pkg("math")),
         ws("sdk").package(pkg("state").dep_at("math", "../../core/math")),
     ]);
     let payload = workspace_level_payload(&monorepo, "core");
@@ -355,15 +355,39 @@ fn workspace_manifest_change_widens_only_its_own_workspace() {
         monorepo,
         &[edit(
             "core/Cargo.toml",
-            "[workspace]\nmembers = [\"math\"]\nresolver = \"2\"\n# touched\n",
+            "[workspace]\nmembers = [\"math\"]\nresolver = \"2\"\n\n[profile.dev]\nopt-level = 1\n",
         )],
         &Expect::exact(&[target("core/math")])
             .require_command(CommandExpectation::new("core", CommandMode::WorkspaceWide))
             .forbid_global_fail_wide()
             .note(
-                "a workspace manifest has no owning package; widening must stay in that workspace",
+                "a profile change can reach every member; widening must stay in that workspace",
             ),
         Some(payload),
+    );
+}
+
+/// Only `core` and its dependent `api` resolve the changed workspace
+/// dependency, so `cli` and a workspace-wide run are left out.
+#[test]
+fn workspace_dependency_change_selects_only_members_that_resolve_it() {
+    let monorepo = Monorepo::new(vec![
+        ws("svc")
+            .lockfile()
+            .package(pkg("core"))
+            .package(pkg("api").dep("core"))
+            .package(pkg("cli")),
+    ]);
+    let manifest =
+        fs::read_to_string(monorepo.root().join("svc/Cargo.toml")).expect("read manifest");
+    check(
+        "workspace_dependency_change_selects_only_members_that_resolve_it",
+        monorepo,
+        &[edit(
+            "svc/Cargo.toml",
+            &format!("{manifest}\n[workspace.dependencies]\ncore = {{ path = \"core\" }}\n"),
+        )],
+        &Expect::exact(&[target("svc/core"), target("svc/api")]).forbid_global_fail_wide(),
     );
 }
 
