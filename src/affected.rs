@@ -1543,7 +1543,7 @@ fn select_lockfile_packages(
                     if !declares_workspace {
                         return None;
                     }
-                    let (workspace, _) =
+                    let (workspace, workspace_root) =
                         workspace_rooted_at(options, metadata, path, "Cargo.toml").ok()?;
                     select_workspace_manifest(
                         options,
@@ -1553,33 +1553,61 @@ fn select_lockfile_packages(
                         head.as_deref(),
                         snapshots,
                     )
-                    .map_err(|reason| Unattributed {
-                        reason,
+                    .map_err(|reason| {
                         // Another workspace that depends on a member by path
                         // builds it with what the member inherits from this
-                        // manifest, unless the change was confined to tables
-                        // that only apply to builds rooted here.
-                        members: if compared_copies(options, repo_root, path, head.as_deref())
-                            .is_ok_and(|copies| {
-                                copies
-                                    .iter()
-                                    .all(|(base, head)| changes_only_local_tables(base, head))
-                            }) {
-                            Vec::new()
-                        } else {
-                            metadata
-                                .packages
-                                .iter()
-                                .filter(|package| package.workspace_path == workspace.path)
-                                .map(|package| package.id.clone())
-                                .collect()
-                        },
+                        // manifest. Only a change confined to tables that
+                        // apply to builds rooted here, in a manifest whose
+                        // readers are known, leaves those builds alone.
+                        let local =
+                            check_attributable(options, repo_root, metadata, path, workspace_root)
+                                .is_ok()
+                                && compared_copies(options, repo_root, path, head.as_deref())
+                                    .is_ok_and(|copies| {
+                                        copies.iter().all(|(base, head)| {
+                                            changes_only_local_tables(base, head)
+                                        })
+                                    });
+                        Unattributed {
+                            reason,
+                            members: if local {
+                                Vec::new()
+                            } else {
+                                workspace_members(repo_root, metadata, &workspace, workspace_root)
+                            },
+                        }
                     })
                 }
                 _ => return None,
             };
             Some((path.clone(), selection))
         })
+        .collect()
+}
+
+/// Every package that may be a member of the workspace rooted at
+/// `workspace_root`, as package ids. The index places packages by directory,
+/// so this takes in packages beneath it that a nested workspace claims, and
+/// every package when the workspace may list members outside its directory.
+fn workspace_members(
+    repo_root: &Path,
+    metadata: &IndexMetadata,
+    workspace: &AffectedWorkspace,
+    workspace_root: &str,
+) -> Vec<String> {
+    let outside = fs::read_to_string(repo_root.join(workspace_root).join("Cargo.toml"))
+        .ok()
+        .and_then(|manifest| workspace_lists_members_outside_its_directory(&manifest))
+        != Some(false);
+    metadata
+        .packages
+        .iter()
+        .filter(|package| {
+            outside
+                || package.workspace_path == workspace.path
+                || path_is_in_workspace(&package.root_path, workspace_root)
+        })
+        .map(|package| package.id.clone())
         .collect()
 }
 
@@ -1632,6 +1660,12 @@ fn select_workspace_manifest(
     for (base, head) in compared_copies(options, repo_root, path, head)? {
         names.extend(changed_workspace_dependencies(&base, &head)?);
     }
+    if names.is_empty() {
+        return Ok(LockfileSelection {
+            packages: Vec::new(),
+            changed_packages: names,
+        });
+    }
     let lockfile_path = format!(
         "{}Cargo.lock",
         path.strip_suffix("Cargo.toml").unwrap_or_default()
@@ -1643,10 +1677,14 @@ fn select_workspace_manifest(
     if snapshots.workspace_lockfiles.get(&lockfile_path) != Some(&Some(lockfile.clone())) {
         return Err("its workspace lockfile changed on disk while the index was built".to_string());
     }
-    // A lockfile the change leaves out must be the checked-out copy: a rewrite
-    // left in the working tree resolves packages the change does not show.
-    if !snapshots.changed.contains_key(&lockfile_path)
-        && file_at(repo_root, Some("HEAD"), &lockfile_path).as_deref() != Some(lockfile.as_str())
+    // The lockfile must be the copy the change ends at, as for its own
+    // attribution when the change includes it, and otherwise the checked-out
+    // copy: a rewrite left in the working tree resolves packages the change
+    // does not show.
+    if snapshots.changed.contains_key(&lockfile_path) {
+        compared_copies(options, repo_root, &lockfile_path, Some(&lockfile))
+            .map_err(|reason| format!("its workspace lockfile cannot be compared: {reason}"))?;
+    } else if file_at(repo_root, Some("HEAD"), &lockfile_path).as_deref() != Some(lockfile.as_str())
     {
         return Err("its workspace lockfile differs from the checked-out copy".to_string());
     }

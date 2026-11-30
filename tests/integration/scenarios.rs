@@ -988,6 +988,33 @@ fn unattributed_root_package_manifest_keeps_its_dependents() {
     );
 }
 
+/// A workspace manifest that changes no workspace dependency needs no
+/// lockfile, so a metadata edit to its root package stays with that package.
+#[test]
+fn root_package_metadata_edit_needs_no_workspace_lockfile() {
+    let root = |description: &str| {
+        format!(
+            "[package]\nname = \"rooted\"\nversion = \"0.1.0\"\nedition = \
+             \"2021\"\n{description}\n[workspace]\nmembers = [\"leaf\"]\nresolver = \"2\"\n"
+        )
+    };
+    let monorepo = Monorepo::new(vec![
+        ws("rooted")
+            .file("Cargo.toml", &root(""))
+            .file("src/lib.rs", "pub fn rooted() -> u32 { 1 }\n")
+            .package(pkg("leaf")),
+    ]);
+    check(
+        "root_package_metadata_edit_needs_no_workspace_lockfile",
+        monorepo,
+        &[edit(
+            "rooted/Cargo.toml",
+            &root("description = \"rooted\"\n"),
+        )],
+        &Expect::exact(&[target("rooted/rooted")]).forbid_global_fail_wide(),
+    );
+}
+
 /// A standalone package's manifest declares no workspace, so a metadata edit
 /// stays with the package as for any member.
 #[test]
