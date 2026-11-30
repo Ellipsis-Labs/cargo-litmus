@@ -951,20 +951,20 @@ fn unattributed_root_package_manifest_keeps_its_dependents() {
         )
     };
     let monorepo = Monorepo::new(vec![
-        ws("w1")
+        ws("rootpkg")
             .lockfile()
             .file("Cargo.toml", &root(""))
             .file("src/lib.rs", "pub fn rootpkg() -> u32 { 1 }\n")
             .package(pkg("member")),
         ws("w2").package(pkg("other")),
-        ws("w3").package(pkg("consumer").dep_at("rootpkg", "../../w1")),
+        ws("w3").package(pkg("consumer").dep_at("rootpkg", "../../rootpkg")),
     ]);
     check(
         "unattributed_root_package_manifest_keeps_its_dependents",
         monorepo,
         &[
             edit(
-                "w1/Cargo.toml",
+                "rootpkg/Cargo.toml",
                 &root(
                     "\n[profile.dev]\nopt-level = 1\n\n[dependencies]\nmember = { path = \
                      \"member\" }\n",
@@ -976,11 +976,14 @@ fn unattributed_root_package_manifest_keeps_its_dependents() {
             ),
         ],
         &Expect::exact(&[
-            target("w1/member"),
+            target("rootpkg/member"),
             target("w2/other"),
             target("w3/consumer"),
         ])
-        .require_command(CommandExpectation::new("w1", CommandMode::WorkspaceWide))
+        .require_command(CommandExpectation::new(
+            "rootpkg",
+            CommandMode::WorkspaceWide,
+        ))
         .forbid_global_fail_wide(),
     );
 }
