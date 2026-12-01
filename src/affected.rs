@@ -373,6 +373,12 @@ fn compute_affected_internal(
     // not match its manifests, and that rewrite must not be mistaken for the
     // change under test.
     let lockfile_snapshots = snapshot_lockfiles(&repo_root, &changed_file_inputs);
+    let changed_file_inputs = account_for_manifest_removals(
+        options,
+        &repo_root,
+        &lockfile_snapshots,
+        changed_file_inputs,
+    );
     let current = match build_or_update_index(
         &IndexOptions {
             root: options.root.clone(),
@@ -1303,6 +1309,43 @@ fn manifest_change_kinds(
     kinds.into_iter().collect()
 }
 
+/// Diff ranges number only the lines a change adds, in the named head rather
+/// than the checkout, and a removed or moved line can change what unchanged
+/// lines mean. So a manifest keeps its ranges only when every compared copy
+/// differs from its base in inert package metadata alone. Otherwise, or when
+/// no base copy can be compared, it keeps none, which leaves any of its lines
+/// possibly changed.
+fn account_for_manifest_removals(
+    options: &AffectedOptions,
+    repo_root: &Path,
+    snapshots: &CargoSnapshots,
+    files: Vec<ChangedFileInput>,
+) -> Vec<ChangedFileInput> {
+    files
+        .into_iter()
+        .map(|mut file| {
+            if file.ranges.is_empty()
+                || !matches!(
+                    cargo_input_kind(&file.path),
+                    Some((InputKind::CargoManifest, _))
+                )
+            {
+                return file;
+            }
+            let head = snapshots.changed.get(&file.path).and_then(Option::as_deref);
+            let inert = compared_copies(options, repo_root, &file.path, head).is_ok_and(|copies| {
+                copies
+                    .iter()
+                    .all(|(base, head)| manifest_difference_is_inert(base, head))
+            });
+            if !inert {
+                file.ranges.clear();
+            }
+            file
+        })
+        .collect()
+}
+
 /// An explanation selecting `roots` and their reverse closures, plus each
 /// `attributed` package id without its closure, flagged when the input affects
 /// it directly. Dependency chains are traced from `roots` alone.
@@ -1941,12 +1984,14 @@ fn compared_copies(
             // a merge commit while naming the pull request's head), in which
             // case the file is attributed for both. A merge of the named head
             // is compared with the commit it merged into, so changes already
-            // on that branch are not attributed to this one.
+            // on that branch are not attributed to this one, and the named
+            // head with the base, even when the merge took the named head's
+            // copy: that copy can undo what the target branch changed.
             let requested = file_at(repo_root, Some(revision), path)
                 .ok_or("the head revision has no readable copy")?;
-            if requested != head {
+            checkout_base = merge_target(repo_root, revision);
+            if requested != head || checkout_base.is_some() {
                 heads.push(requested);
-                checkout_base = merge_target(repo_root, revision);
             }
             base
         }
@@ -2501,23 +2546,29 @@ fn package_build_inputs_propagate(
     })
 }
 
-/// Manifest keys that cannot change what dependents compile. Unrecognized
-/// tables and keys count as semantic, so unknown edits widen instead of
-/// narrowing.
-const INERT_MANIFEST_KEYS: &[&str] = &[
-    "authors",
-    "categories",
-    "description",
-    "documentation",
-    "homepage",
-    "keywords",
-    "license",
-    "license-file",
-    "publish",
-    "readme",
-    "repository",
-    "rust-version",
-];
+/// Manifest keys that cannot change what dependents compile. Keys Cargo hands
+/// to compiled code as `CARGO_PKG_*` variables (`description`, `authors`,
+/// `license`, `repository`, and the like) are not among them, since code and
+/// macros can read them. Unrecognized tables and keys count as semantic, so
+/// unknown edits widen instead of narrowing.
+const INERT_MANIFEST_KEYS: &[&str] = &["categories", "documentation", "keywords", "publish"];
+
+/// Whether two copies of a manifest differ only in inert package metadata:
+/// the `[package]` keys in [`INERT_MANIFEST_KEYS`] and `[package.metadata]`.
+/// A copy that does not parse counts as a semantic difference.
+fn manifest_difference_is_inert(base: &str, head: &str) -> bool {
+    let semantic = |manifest: &str| {
+        let mut manifest = toml::from_str::<toml::Table>(manifest).ok()?;
+        if let Some(package) = manifest
+            .get_mut("package")
+            .and_then(toml::Value::as_table_mut)
+        {
+            package.retain(|key, _| key != "metadata" && !INERT_MANIFEST_KEYS.contains(&key));
+        }
+        Some(manifest)
+    };
+    matches!((semantic(base), semantic(head)), (Some(base), Some(head)) if base == head)
+}
 
 fn manifest_edit_is_inert(contents: Option<&str>, ranges: &[ChangedLineRange]) -> bool {
     let (Some(contents), false) = (contents, ranges.is_empty()) else {
@@ -4610,8 +4661,8 @@ mod platform;
     #[test]
     fn manifest_edits_are_inert_only_for_package_metadata() {
         let manifest = "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \
-                        \"2021\"\ndescription = \"api crate\"\n\n[dependencies]\nhelper = { path \
-                        = \"../helper\" }\n";
+                        \"2021\"\nkeywords = [\"api\"]\n\n[dependencies]\nhelper = { path = \
+                        \"../helper\" }\n";
         let range = |start_line: usize, end_line: usize| ChangedLineRange {
             start_line,
             end_line,
@@ -5321,5 +5372,64 @@ mod platform;
                 CargoChangeKind::WorkspaceInheritance,
             ]
         );
+    }
+
+    #[test]
+    fn manifest_differences_are_inert_only_in_package_metadata() {
+        let base = "[package]\nname = \"api\"\nkeywords = [\"old\"]\ndescription = \
+                    \"api\"\n\n[package.metadata.docs]\nall = true\n\n[dependencies] # \
+                    sorted\nhelper = \"1\"\n\n[features]\nextra = []\n";
+        let inert = |head: &str| manifest_difference_is_inert(base, head);
+
+        assert!(inert(&base.replace("\"old\"", "\"new\"")));
+        assert!(inert(&base.replace("all = true", "all = false")));
+        assert!(inert(&base.replace("# sorted", "# kept sorted")));
+        // Cargo hands the description to compiled code as CARGO_PKG_DESCRIPTION.
+        assert!(!inert(
+            &base.replace("description = \"api\"", "description = \"API\"")
+        ));
+        assert!(!inert(&base.replace("helper = \"1\"\n", "")));
+        assert!(!inert(
+            &base.replace("helper = \"1\"\n", "helper = \"1\"\nother = \"1\"\n")
+        ));
+        assert!(!inert(&base.replace("extra = []\n", "")));
+        assert!(!inert(&base.replace("\n[features]\nextra = []\n", "")));
+        // Dropping the metadata header moves `all` into `[package]`.
+        assert!(!inert(&base.replace("\n[package.metadata.docs]\n", "\n")));
+        assert!(!inert("[package"));
+    }
+
+    #[test]
+    fn manifest_ranges_are_dropped_without_a_base_copy() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let manifest = "[package]\nname = \"api\"\ndescription = \"api\"\n";
+        fs::create_dir_all(root.path().join("api")).expect("create package dir");
+        fs::write(root.path().join("api/Cargo.toml"), manifest).expect("write manifest");
+        let line = ChangedLineRange {
+            start_line: 3,
+            end_line: 3,
+        };
+        let options = AffectedOptions {
+            root: root.path().to_path_buf(),
+            files: Vec::new(),
+            changed_files: Vec::new(),
+            base_cache: None,
+            current_cache: None,
+            change_source: None,
+        };
+        let snapshots = CargoSnapshots {
+            changed: BTreeMap::from([("api/Cargo.toml".to_string(), Some(manifest.to_string()))]),
+            workspace_lockfiles: BTreeMap::new(),
+        };
+        let files = ["api/Cargo.toml", "api/src/lib.rs"].map(|path| ChangedFileInput {
+            path: path.to_string(),
+            ranges: vec![line.clone()],
+        });
+
+        let files =
+            account_for_manifest_removals(&options, root.path(), &snapshots, files.to_vec());
+
+        assert!(files[0].ranges.is_empty());
+        assert_eq!(files[1].ranges, vec![line]);
     }
 }

@@ -193,8 +193,8 @@ fn inert_manifest_change_in_leaf_stays_package_local() {
         monorepo,
         &[edit(
             "core/math/Cargo.toml",
-            "[package]\nname = \"math\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndescription = \
-             \"math helpers\"\n",
+            "[package]\nname = \"math\"\nversion = \"0.1.0\"\nedition = \"2021\"\nkeywords = \
+             [\"math\"]\n",
         )],
         &Expect::exact(&[target("core/math")])
             .note("an inert manifest edit selects the owning package, not the workspace"),
@@ -1009,7 +1009,7 @@ fn root_package_metadata_edit_needs_no_workspace_lockfile() {
         monorepo,
         &[edit(
             "rooted/Cargo.toml",
-            &root("description = \"rooted\"\n"),
+            &root("keywords = [\"rooted\"]\n"),
         )],
         &Expect::exact(&[target("rooted/rooted")]).forbid_global_fail_wide(),
     );
@@ -1033,7 +1033,7 @@ fn standalone_package_manifest_edit_stays_package_local() {
     check(
         "standalone_package_manifest_edit_stays_package_local",
         monorepo,
-        &[edit("solo/Cargo.toml", &solo("description = \"solo\"\n"))],
+        &[edit("solo/Cargo.toml", &solo("keywords = [\"solo\"]\n"))],
         &Expect::exact(&[target("solo/solo")]).forbid_global_fail_wide(),
     );
 }
@@ -1392,11 +1392,125 @@ fn inert_manifest_change_stays_package_local() {
         monorepo,
         &[edit(
             "app/api/Cargo.toml",
-            "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndescription = \
-             \"api crate\"\n",
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2021\"\nkeywords = \
+             [\"api\"]\n",
         )],
         &Expect::exact(&[target("app/api")])
             .note("edits confined to inert metadata do not change what dependents compile"),
+    );
+}
+
+#[test]
+fn inert_manifest_change_that_replaces_metadata_stays_package_local() {
+    let monorepo = Monorepo::new(vec![
+        ws("app")
+            .package(pkg("api").manifest_extra("keywords = [\"old\"]"))
+            .package(pkg("consumer").dep("api")),
+    ]);
+    check(
+        "inert_manifest_change_that_replaces_metadata_stays_package_local",
+        monorepo,
+        &[edit(
+            "app/api/Cargo.toml",
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\nkeywords = \
+             [\"new\"]\n",
+        )],
+        &Expect::exact(&[target("app/api")])
+            .note("a metadata line it removes is as inert as the one it adds"),
+    );
+}
+
+/// Cargo hands `description` to compiled code as `CARGO_PKG_DESCRIPTION`, so a
+/// dependent's tests can observe it.
+#[test]
+fn cargo_exposed_metadata_change_keeps_dependents_selected() {
+    let monorepo = Monorepo::new(vec![
+        ws("app")
+            .package(pkg("api"))
+            .package(pkg("consumer").dep("api")),
+    ]);
+    check(
+        "cargo_exposed_metadata_change_keeps_dependents_selected",
+        monorepo,
+        &[edit(
+            "app/api/Cargo.toml",
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndescription = \
+             \"api crate\"\n",
+        )],
+        &Expect::exact(&[target("app/api"), target("app/consumer")]),
+    );
+}
+
+/// The merge resolves a conflict by keeping the pull request's manifest, which
+/// only adds keywords, and so drops the default feature `master` added. The
+/// merge is compared with `master` as well as the pull request's own change.
+#[test]
+fn merge_checkout_that_undoes_a_target_branch_manifest_change_selects_dependents() {
+    let monorepo = Monorepo::new(vec![
+        ws("app")
+            .package(pkg("api").feature("extra", &[]))
+            .package(pkg("consumer").dep("api")),
+    ]);
+    let path = "app/api/Cargo.toml";
+    let manifest = fs::read_to_string(monorepo.root().join(path)).expect("read manifest");
+    let base = monorepo.commit("base");
+    let pull_request = manifest.replace("[package]\n", "[package]\nkeywords = [\"api\"]\n");
+    monorepo.write(path, &pull_request);
+    let pull = monorepo.commit("pull request");
+    monorepo.write(path, &format!("{manifest}default = [\"extra\"]\n"));
+    let master = monorepo.commit_with_parents("master", &[&base]);
+    monorepo.write(path, &pull_request);
+    monorepo.commit_with_parents("merge", &[&master, &pull]);
+    check_selection(
+        "merge_checkout_that_undoes_a_target_branch_manifest_change_selects_dependents",
+        &monorepo,
+        "",
+        &["--base", &base, "--head", &pull],
+        &[path],
+        &Expect::exact(&[target("app/api"), target("app/consumer")]).forbid_global_fail_wide(),
+    );
+}
+
+#[test]
+fn inert_manifest_addition_with_removed_dependency_keeps_dependents_selected() {
+    let monorepo = Monorepo::new(vec![
+        ws("app")
+            .package(pkg("helper"))
+            .package(pkg("api").dep("helper"))
+            .package(pkg("consumer").dep("api")),
+    ]);
+    check(
+        "inert_manifest_addition_with_removed_dependency_keeps_dependents_selected",
+        monorepo,
+        &[edit(
+            "app/api/Cargo.toml",
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2021\"\nkeywords = \
+             [\"api\"]\n\n[dependencies]\n",
+        )],
+        &Expect::exact(&[target("app/api"), target("app/consumer")]).note(
+            "removing a dependency changes what api builds with even though the only added line \
+             is inert",
+        ),
+    );
+}
+
+#[test]
+fn inert_manifest_addition_with_removed_feature_keeps_dependents_selected() {
+    let monorepo = Monorepo::new(vec![
+        ws("app")
+            .package(pkg("api").feature("extra", &[]))
+            .package(pkg("consumer").dep("api")),
+    ]);
+    check(
+        "inert_manifest_addition_with_removed_feature_keeps_dependents_selected",
+        monorepo,
+        &[edit(
+            "app/api/Cargo.toml",
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2021\"\nkeywords = \
+             [\"api\"]\n",
+        )],
+        &Expect::exact(&[target("app/api"), target("app/consumer")])
+            .note("removing a feature table changes what dependents can enable on api"),
     );
 }
 
