@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::changed_files::{
     ChangeSource, ChangedFileInput, ChangedLineRange, file_at, merge_changed_file_inputs,
-    merge_target, repository_root,
+    merge_target, removed_lines, repository_root,
 };
 use crate::config::{ConfiguredInput, LitmusConfig, RuleSelection};
 use crate::error::Result;
@@ -373,6 +373,12 @@ fn compute_affected_internal(
     // not match its manifests, and that rewrite must not be mistaken for the
     // change under test.
     let lockfile_snapshots = snapshot_lockfiles(&repo_root, &changed_file_inputs);
+    let changed_file_inputs = account_for_manifest_removals(
+        options,
+        &repo_root,
+        &lockfile_snapshots,
+        changed_file_inputs,
+    );
     let current = match build_or_update_index(
         &IndexOptions {
             root: options.root.clone(),
@@ -1301,6 +1307,43 @@ fn manifest_change_kinds(
         kinds.insert(CargoChangeKind::ManifestOther);
     }
     kinds.into_iter().collect()
+}
+
+/// Diff ranges number only the lines a change adds, so a manifest's ranges
+/// describe its edit only when every line it removes is inert package metadata
+/// as well. Otherwise, or when no base copy shows what it removed, the
+/// manifest keeps no ranges, which leaves any of its lines possibly changed.
+fn account_for_manifest_removals(
+    options: &AffectedOptions,
+    repo_root: &Path,
+    snapshots: &CargoSnapshots,
+    files: Vec<ChangedFileInput>,
+) -> Vec<ChangedFileInput> {
+    files
+        .into_iter()
+        .map(|mut file| {
+            if file.ranges.is_empty()
+                || !matches!(
+                    cargo_input_kind(&file.path),
+                    Some((InputKind::CargoManifest, _))
+                )
+            {
+                return file;
+            }
+            let head = snapshots.changed.get(&file.path).and_then(Option::as_deref);
+            let removals_inert =
+                compared_copies(options, repo_root, &file.path, head).is_ok_and(|copies| {
+                    copies.iter().all(|(base, head)| {
+                        removed_lines(base, head)
+                            .is_some_and(|removed| manifest_lines_are_inert(base, &removed))
+                    })
+                });
+            if !removals_inert {
+                file.ranges.clear();
+            }
+            file
+        })
+        .collect()
 }
 
 /// An explanation selecting `roots` and their reverse closures, plus each
@@ -2523,6 +2566,12 @@ fn manifest_edit_is_inert(contents: Option<&str>, ranges: &[ChangedLineRange]) -
     let (Some(contents), false) = (contents, ranges.is_empty()) else {
         return false;
     };
+    manifest_lines_are_inert(contents, ranges)
+}
+
+/// Whether every line of `contents` within `ranges` sets inert package
+/// metadata, read in the table that holds it.
+fn manifest_lines_are_inert(contents: &str, ranges: &[ChangedLineRange]) -> bool {
     let mut table = String::new();
     for (offset, line) in contents.lines().enumerate() {
         let line_number = offset + 1;
@@ -5321,5 +5370,57 @@ mod platform;
                 CargoChangeKind::WorkspaceInheritance,
             ]
         );
+    }
+
+    #[test]
+    fn manifest_removals_count_against_inertness() {
+        let base = "[package]\nname = \"api\"\ndescription = \"old\"\n\n[dependencies]\nhelper = \
+                    \"1\"\n\n[features]\nextra = []\n";
+        let inert = |head: &str| {
+            removed_lines(base, head)
+                .is_some_and(|removed| manifest_lines_are_inert(base, &removed))
+        };
+
+        assert!(inert(&base.replace("\"old\"", "\"new\"")));
+        assert!(!inert(&base.replace("helper = \"1\"\n", "")));
+        assert!(!inert(&base.replace("extra = []\n", "")));
+        assert!(!inert(&base.replace("\n[features]\nextra = []\n", "")));
+    }
+
+    #[test]
+    fn manifest_ranges_are_dropped_without_a_base_copy() {
+        let line = ChangedLineRange {
+            start_line: 3,
+            end_line: 3,
+        };
+        let options = AffectedOptions {
+            root: PathBuf::from("/nonexistent"),
+            files: Vec::new(),
+            changed_files: Vec::new(),
+            base_cache: None,
+            current_cache: None,
+            change_source: None,
+        };
+        let snapshots = CargoSnapshots {
+            changed: BTreeMap::from([(
+                "api/Cargo.toml".to_string(),
+                Some("[package]\nname = \"api\"\ndescription = \"api\"\n".to_string()),
+            )]),
+            workspace_lockfiles: BTreeMap::new(),
+        };
+        let files = ["api/Cargo.toml", "api/src/lib.rs"].map(|path| ChangedFileInput {
+            path: path.to_string(),
+            ranges: vec![line.clone()],
+        });
+
+        let files = account_for_manifest_removals(
+            &options,
+            Path::new("/nonexistent"),
+            &snapshots,
+            files.to_vec(),
+        );
+
+        assert!(files[0].ranges.is_empty());
+        assert_eq!(files[1].ranges, vec![line]);
     }
 }

@@ -1401,6 +1401,69 @@ fn inert_manifest_change_stays_package_local() {
 }
 
 #[test]
+fn inert_manifest_change_that_replaces_metadata_stays_package_local() {
+    let monorepo = Monorepo::new(vec![
+        ws("app")
+            .package(pkg("api").manifest_extra("description = \"old\""))
+            .package(pkg("consumer").dep("api")),
+    ]);
+    check(
+        "inert_manifest_change_that_replaces_metadata_stays_package_local",
+        monorepo,
+        &[edit(
+            "app/api/Cargo.toml",
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\ndescription = \
+             \"new\"\n",
+        )],
+        &Expect::exact(&[target("app/api")])
+            .note("a metadata line it removes is as inert as the one it adds"),
+    );
+}
+
+#[test]
+fn inert_manifest_addition_with_removed_dependency_keeps_dependents_selected() {
+    let monorepo = Monorepo::new(vec![
+        ws("app")
+            .package(pkg("helper"))
+            .package(pkg("api").dep("helper"))
+            .package(pkg("consumer").dep("api")),
+    ]);
+    check(
+        "inert_manifest_addition_with_removed_dependency_keeps_dependents_selected",
+        monorepo,
+        &[edit(
+            "app/api/Cargo.toml",
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndescription = \
+             \"api crate\"\n\n[dependencies]\n",
+        )],
+        &Expect::exact(&[target("app/api"), target("app/consumer")]).note(
+            "removing a dependency changes what api builds with even though the only added line \
+             is inert",
+        ),
+    );
+}
+
+#[test]
+fn inert_manifest_addition_with_removed_feature_keeps_dependents_selected() {
+    let monorepo = Monorepo::new(vec![
+        ws("app")
+            .package(pkg("api").feature("extra", &[]))
+            .package(pkg("consumer").dep("api")),
+    ]);
+    check(
+        "inert_manifest_addition_with_removed_feature_keeps_dependents_selected",
+        monorepo,
+        &[edit(
+            "app/api/Cargo.toml",
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndescription = \
+             \"api crate\"\n",
+        )],
+        &Expect::exact(&[target("app/api"), target("app/consumer")])
+            .note("removing a feature table changes what dependents can enable on api"),
+    );
+}
+
+#[test]
 fn manifest_and_library_changes_keep_dependents_selected() {
     let monorepo = Monorepo::new(vec![
         ws("app")

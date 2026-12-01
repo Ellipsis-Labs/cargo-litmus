@@ -108,7 +108,11 @@ Litmus classifies each changed path in precedence order:
 
 Package-local narrowing requires every changed path to qualify. A manifest or
 binary-entrypoint change cannot hide a simultaneous library change: dependent
-tests remain selected. Lockfiles are known Cargo inputs, but never justify
+tests remain selected. A manifest change narrows only when every line it adds
+or removes sets inert package metadata (`description`, `keywords`, `license`,
+`[package.metadata]`, and similar); removed lines are read from the base copy,
+so without a base revision a manifest change keeps its dependents selected.
+Lockfiles are known Cargo inputs, but never justify
 package-local narrowing, and a change that includes a lockfile or a workspace
 dependency change is not narrowed at all.
 Production code stays production regardless of layout: `src/tests/`, a custom
