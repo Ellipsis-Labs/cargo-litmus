@@ -1984,12 +1984,14 @@ fn compared_copies(
             // a merge commit while naming the pull request's head), in which
             // case the file is attributed for both. A merge of the named head
             // is compared with the commit it merged into, so changes already
-            // on that branch are not attributed to this one.
+            // on that branch are not attributed to this one, and the named
+            // head with the base, even when the merge took the named head's
+            // copy: that copy can undo what the target branch changed.
             let requested = file_at(repo_root, Some(revision), path)
                 .ok_or("the head revision has no readable copy")?;
-            if requested != head {
+            checkout_base = merge_target(repo_root, revision);
+            if requested != head || checkout_base.is_some() {
                 heads.push(requested);
-                checkout_base = merge_target(repo_root, revision);
             }
             base
         }
@@ -2544,23 +2546,12 @@ fn package_build_inputs_propagate(
     })
 }
 
-/// Manifest keys that cannot change what dependents compile. Unrecognized
-/// tables and keys count as semantic, so unknown edits widen instead of
-/// narrowing.
-const INERT_MANIFEST_KEYS: &[&str] = &[
-    "authors",
-    "categories",
-    "description",
-    "documentation",
-    "homepage",
-    "keywords",
-    "license",
-    "license-file",
-    "publish",
-    "readme",
-    "repository",
-    "rust-version",
-];
+/// Manifest keys that cannot change what dependents compile. Keys Cargo hands
+/// to compiled code as `CARGO_PKG_*` variables (`description`, `authors`,
+/// `license`, `repository`, and the like) are not among them, since code and
+/// macros can read them. Unrecognized tables and keys count as semantic, so
+/// unknown edits widen instead of narrowing.
+const INERT_MANIFEST_KEYS: &[&str] = &["categories", "documentation", "keywords", "publish"];
 
 /// Whether two copies of a manifest differ only in inert package metadata:
 /// the `[package]` keys in [`INERT_MANIFEST_KEYS`] and `[package.metadata]`.
@@ -4670,8 +4661,8 @@ mod platform;
     #[test]
     fn manifest_edits_are_inert_only_for_package_metadata() {
         let manifest = "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \
-                        \"2021\"\ndescription = \"api crate\"\n\n[dependencies]\nhelper = { path \
-                        = \"../helper\" }\n";
+                        \"2021\"\nkeywords = [\"api\"]\n\n[dependencies]\nhelper = { path = \
+                        \"../helper\" }\n";
         let range = |start_line: usize, end_line: usize| ChangedLineRange {
             start_line,
             end_line,
@@ -5385,17 +5376,22 @@ mod platform;
 
     #[test]
     fn manifest_differences_are_inert_only_in_package_metadata() {
-        let base = "[package]\nname = \"api\"\ndescription = \
-                    \"old\"\n\n[package.metadata.docs]\nall = true\n\n[dependencies]\nhelper = \
-                    \"1\"\n\n[features]\nextra = []\n";
+        let base = "[package]\nname = \"api\"\nkeywords = [\"old\"]\ndescription = \
+                    \"api\"\n\n[package.metadata.docs]\nall = true\n\n[dependencies] # \
+                    sorted\nhelper = \"1\"\n\n[features]\nextra = []\n";
         let inert = |head: &str| manifest_difference_is_inert(base, head);
 
         assert!(inert(&base.replace("\"old\"", "\"new\"")));
         assert!(inert(&base.replace("all = true", "all = false")));
-        assert!(inert(
-            &base.replace("[dependencies]", "[dependencies] # sorted")
+        assert!(inert(&base.replace("# sorted", "# kept sorted")));
+        // Cargo hands the description to compiled code as CARGO_PKG_DESCRIPTION.
+        assert!(!inert(
+            &base.replace("description = \"api\"", "description = \"API\"")
         ));
         assert!(!inert(&base.replace("helper = \"1\"\n", "")));
+        assert!(!inert(
+            &base.replace("helper = \"1\"\n", "helper = \"1\"\nother = \"1\"\n")
+        ));
         assert!(!inert(&base.replace("extra = []\n", "")));
         assert!(!inert(&base.replace("\n[features]\nextra = []\n", "")));
         // Dropping the metadata header moves `all` into `[package]`.
