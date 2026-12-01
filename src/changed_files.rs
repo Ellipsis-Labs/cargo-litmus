@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use git2::{Delta, Diff, DiffFindOptions, DiffOptions, ObjectType, Oid, Patch, Repository, Tree};
+use git2::{Delta, Diff, DiffFindOptions, DiffOptions, ObjectType, Oid, Repository, Tree};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -307,37 +307,6 @@ fn changed_files_from_diff(mut diff: Diff<'_>) -> Result<Vec<ChangedFileInput>> 
             .into_iter()
             .map(|(path, ranges)| ChangedFileInput { path, ranges }),
     ))
-}
-
-/// The lines of `base` that `head` no longer holds, numbered as in `base`.
-/// Diff ranges number only the lines a change adds, so these are what a
-/// change removed. Returns `None` when the copies cannot be compared.
-pub fn removed_lines(base: &str, head: &str) -> Option<Vec<ChangedLineRange>> {
-    let mut options = DiffOptions::new();
-    options.context_lines(0).force_text(true);
-    let patch = Patch::from_buffers(
-        base.as_bytes(),
-        None,
-        head.as_bytes(),
-        None,
-        Some(&mut options),
-    )
-    .ok()?;
-    let mut removed = Vec::new();
-    for hunk in 0..patch.num_hunks() {
-        for index in 0..patch.num_lines_in_hunk(hunk).ok()? {
-            let line = patch.line_in_hunk(hunk, index).ok()?;
-            if line.origin() != '-' {
-                continue;
-            }
-            let line_number = usize::try_from(line.old_lineno()?).ok()?;
-            removed.push(ChangedLineRange {
-                start_line: line_number,
-                end_line: line_number,
-            });
-        }
-    }
-    Some(removed)
 }
 
 fn insert_path_only(by_path: &mut BTreeMap<String, Vec<ChangedLineRange>>, path: Option<&str>) {
@@ -767,22 +736,5 @@ mod tests {
 
         assert!(matches!(combined.source, ChangeSource::Combined { .. }));
         assert_eq!(combined.files.len(), 3);
-    }
-
-    #[test]
-    fn removed_lines_number_what_head_dropped_from_base() {
-        let base = "[package]\nname = \"api\"\n\n[dependencies]\nhelper = \"1\"\n";
-        let head = "[package]\nname = \"api\"\ndescription = \"api\"\n\n[dependencies]\n";
-        let line = |line| ChangedLineRange {
-            start_line: line,
-            end_line: line,
-        };
-
-        assert_eq!(removed_lines(base, head), Some(vec![line(5)]));
-        assert_eq!(removed_lines(base, base), Some(Vec::new()));
-        assert_eq!(
-            removed_lines(base, &base.replace("\"1\"", "\"2\"")),
-            Some(vec![line(5)])
-        );
     }
 }
