@@ -2572,8 +2572,7 @@ fn manifest_difference_is_inert(base: &str, head: &str) -> bool {
             .get_mut("package")
             .and_then(toml::Value::as_table_mut)
         {
-            package
-                .retain(|key, _| key != "metadata" && !INERT_MANIFEST_KEYS.contains(&key.as_str()));
+            package.retain(|key, _| key != "metadata" && !INERT_MANIFEST_KEYS.contains(&key));
         }
         Some(manifest)
     };
